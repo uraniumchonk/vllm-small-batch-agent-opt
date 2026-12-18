@@ -2,7 +2,7 @@
 
 vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwen models (Gated DeltaNet + attention) with speculative decoding on **2× RTX 3090 (PCIe peer-to-peer through a switch, no NVLink)**.
 
-> **Live in production (since 2026-12-05; v2.3 since 2026-12-13):** **Qwen4-35B-A3B** (MoE, W4A16 experts + FP8 PLE on NVMe, MTP with 4 probabilistic drafts at 1–2 requests and 2 from 3 up). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
+> **Live in production (since 2026-12-05; v2.3 since 2026-12-13):** **Qwen4-35B-A3B** (MoE, W4A16 experts, PLE table on NVMe: official BF16 since 2026-12-14, FP8 before; MTP with 4 probabilistic drafts at 1–2 requests and 2 from 3 up). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
 >
 > **v2.3 status:** live since 2026-12-13 00:28: v2.2 plus one patch. A request that computes its prompt (nothing served from cache) now holds about its prompt's KV blocks plus a fixed number while it runs, instead of about twice its prompt's blocks. No speed change expected; not timed.
 
@@ -27,7 +27,7 @@ Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tab
 
 ![Qwen4-35B-A3B on 2x RTX 3090: upstream build without patches vs our patches (v2), aggregate tok/s at 1-8 requests](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_toks_upstream_vs_patches_20261211.svg)
 
-*Measured in two sessions (dates in the legend), same six prompts. All five arms: [throughput sweep](#throughput-sweep-upstream--v1--v2-temperature-0). The charts on this page show v2 of 2026-12-11; v2.1 was measured against v2 only on the sampled replay below, and v2.2 and v2.3 (live since 2026-12-13 00:28) were not timed, so they are not redrawn.*
+*Measured in two sessions (dates in the legend), same six prompts. All five arms: [throughput sweep](#throughput-sweep-upstream--v1--v2-temperature-0). The charts on this page show v2 of 2026-12-11 (FP8 PLE table); v2.1 was measured against v2 only on the sampled replay below, and v2.2 and v2.3 (live since 2026-12-13 00:28) were not timed, so they are not redrawn.*
 
 ### v2.1 against v2 (2026-12-12, same session)
 
@@ -134,7 +134,7 @@ Builds on similar consumer GPUs, ours and other people's. Each row links to its 
 
 | Build | GPUs | Model | Weights · KV | Drafter | 1 req | Our patches |
 |---|---|---|---|---|---:|---|
-| [This repo, live](#ob-ours-35b) | 2× 3090<br>*(PCIe, no NVLink)* | Qwen4&#8209;35B&#8209;A3B | W4A16 + FP8 PLE<br>BF16&nbsp;·&nbsp;562K | MTP 4<br>*(probabilistic)* | 340&nbsp;tok/s<br>*(temp&nbsp;0)* | — |
+| [This repo, live](#ob-ours-35b) | 2× 3090<br>*(PCIe, no NVLink)* | Qwen4&#8209;35B&#8209;A3B | W4A16 + BF16 PLE<br>BF16&nbsp;·&nbsp;562K | MTP 4<br>*(probabilistic)* | 340&nbsp;tok/s<br>*(temp&nbsp;0,<br>FP8 PLE)* | — |
 | [This repo, previous](#ob-ours-27b) | 2× 3090<br>*(PCIe, no NVLink)* | Qwen3.8&#8209;27B | AWQ-INT4<br>FP8&nbsp;·&nbsp;467K | DFlash2 W4A16<br>*(K=7)* | 130–507<br>tok/s | — |
 | [TheInfamousJrod<br>27B, 4 GPUs](#ob-jrod-27b) | 4× 3090<br>*(2 NVLink pairs)* | Qwen3.8&#8209;27B | BF16<br>BF16&nbsp;·&nbsp;262K | DFlash2 Kapitsa<br>*(W4A16, k=11)* | 327&nbsp;tok/s | yes<br>*(8 patches)* |
 | [TheInfamousJrod<br>27B, 2 GPUs](#ob-jrod-27b) | 2× 3090<br>*(1 NVLink pair)* | Qwen3.8&#8209;27B | official FP8<br>BF16&nbsp;·&nbsp;131K | DFlash2 Kapitsa<br>*(W4A16, k=11)* | 330&nbsp;tok/s | yes<br>*(8 patches)* |
@@ -188,7 +188,7 @@ Port this, make no mistake.
 
 - **No NVLink does not mean no P2P.** Our GeForce RTX 3090s run peer-to-peer at ~26 GB/s per direction (1.35 µs) through a PCIe switch using NVIDIA's open kernel modules + the GeForce P2P patch. On 35B (MTP 1, 2026-12-04), FlashInfer PCIe IPC all-reduce beat P2P-off by 10–15% at 1 req and 12.5–30.7% at 4/6/12/16/24 req (54.6% at 8, where P2P-off dipped below its 6-req level). Setup & traps: [`hardware/pcie-p2p.md`](hardware/pcie-p2p.md).
 - **The 20 GB PLE table does not need to sit in RAM.** Reading rows from NVMe while layer 0 computes (`E066`, `E072`) matches upstream pinned RAM even with the page cache dropped (our rig: 12-core Ryzen 9 5900X, WD SN850X). A reader on an 8-core CPU reported pinned RAM 13–22% faster; fewer cores and other SSDs are untested here ([details](qwen4-35b-a3b/README.md#before-you-change-these-for-your-machine)).
-- **MoE runs do not repeat bit for bit.** Sending the same request alone three times to one server matched in 0 of 560 prompt positions. Our `E069` test switch makes repeats identical at an 18–23% speed cost. Quality checks therefore compare against a rerun floor measured the same way; the FP8 PLE table vs the official BF16 table falls inside that floor, so production uses FP8.
+- **MoE runs do not repeat bit for bit.** Sending the same request alone three times to one server matched in 0 of 560 prompt positions. Our `E069` test switch makes repeats identical at an 18–23% speed cost. Quality checks therefore compare against a rerun floor measured the same way; the FP8 PLE table vs the official BF16 table falls inside that floor, so production used FP8 until 2026-12-14; it reads the BF16 table since.
 - **Silent KV corruption on hybrid CoW copy (`E031`).** vLLM 0.33.0 de-duplicated per-layer KV views by `(device, data_ptr())` alone, skipping attention and drafter views that shared a start address with a GDN state (KL 1.2e-2 before the fix; bitwise exact after).
 - **`torch.compile` hiding a passing kernel (`E006a → E006c`).** Tracing froze `x.shape[0] <= 16`, so the compiled graph never called the Triton GEMM. Only `nsys` kernel names revealed it.
 - **Profiler distortion (`E020`, `E026`).** `nsys --cuda-graph-trace=node` inflated a CUDA graph launch from 58 µs to 954 µs.

@@ -12,10 +12,11 @@ Agents start at [`AGENTS.md`](../AGENTS.md) · All experiments and measured tabl
 
 - **Model:** Qwen4-35B-A3B — 40 layers (`10 × (3 GDN + 1 QSA)`), 256 routed experts (8 routed + 1 shared active per token), 10M-row PLE n-gram table, 1 MTP layer.
   - **Base checkpoint:** [`Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE`](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE) — routed experts INT4 (`compressed-tensors`, group 32), PLE table FP8 (20.48 GB), everything else BF16.
-  - **Production model folder (since 2026-12-07; v1, v2, v2.1, v2.2 and v2.3):** base checkpoint plus two changes:
+  - **Production model folder (since 2026-12-07; v1, v2, v2.1, v2.2 and v2.3):** base checkpoint plus three changes:
     1. MTP layer replaced by Qwen's 2026-12-07 update ([`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B), *"Update MTP weights (1207)"*; MTP experts quantized INT4 group 32, other MTP tensors BF16; main weights unchanged).
     2. `zh_hant` component of [`LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA`](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) v2.0 merged into `lm_head` at scale 1.0 (reduces Simplified-Chinese tokens in Traditional-Chinese replies).
-    *(2026-12-05 numbers below use the published checkpoint; v1/v2 numbers use the production folder.)*
+    3. Since 2026-12-14 01:00 the PLE table is the official BF16 table of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (41.0 GB) in place of the FP8 one; the 12-05 A/B found the same speed ([results](results/README.md#ple-table-fp8-vs-the-official-bf16-table-warm-and-cold-page-cache-2026-12-05)).
+    *(2026-12-05 numbers below use the published checkpoint; v1/v2 numbers use the production folder with the FP8 table.)*
 - **Machine:** 2× RTX 3090 (`sm_86`), TP2 over PCIe with peer-to-peer on (no NVLink bridge: PCIe switch + NVIDIA open kernel modules with the GeForce P2P patch, [`hardware/pcie-p2p.md`](../hardware/pcie-p2p.md)); PLE table read from an NVMe SSD.
 
 Why these patches exist for this setup:
