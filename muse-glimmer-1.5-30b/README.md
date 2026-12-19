@@ -71,7 +71,7 @@ Full tables and raw-file basis: [`results/README.md`](results/README.md).
 | Part | What we run |
 |---|---|
 | Cards | two RTX 3090 at 300 W, no NVLink bridge |
-| Between them | PCIe Gen4 switch, about 26 GB/s per direction, direct transfer ([how](../hardware/pcie-p2p.md)) |
+| Between them | [PCIe Gen4 switch](../hardware/pcie-p2p.md), direct transfer at about 26 GB/s per direction |
 | Driver | 610.43.02, NVIDIA open kernel modules with the GeForce P2P patch |
 | CPU and RAM | Ryzen 9 5900X, 125 GB |
 | Engine | vLLM PR #71659, PyTorch 2.14.0+cu132, FlashInfer 0.7.6, Triton 3.8.0, Python 3.12.3 |
