@@ -35,6 +35,7 @@ Shared 3,190-token prefix, official sampling (`temperature=1.0`, `top_p=0.95`, `
 | Tuned v1 *(64K draft head)* | 105,131 | 17.13&nbsp;ms<br>*(155.8)* | 21.67&nbsp;ms<br>*(424.2)* | 24.02&nbsp;ms<br>*(590.8)* | 38.69&nbsp;s<br>*(2,718&nbsp;tok/s)* |
 | LMCache &amp; media *(v1)* | 91,638 | 16.96&nbsp;ms<br>*(125.1)* | 21.99&nbsp;ms<br>*(327.8)* | 23.25&nbsp;ms<br>*(528.1)* | 33.04&nbsp;s<br>*(2,774&nbsp;tok/s)* |
 
+- **Cold prefill at 148,967 tokens (v4 live, entrance probe):** **59.0 s** (`2,526 tok/s`; 105,131 tokens above: `38.7 s`, `2,718 tok/s`). A 128K cold prompt was not measured directly (`~49–51 s` interpolated, almost 4× slower than 35B's `13 s` at 131K).
 - **KV pool growth across versions:** text-only tuned build 2,127,228 tokens (8.11 × 262K); with 32 or 64 pictures 1,930,364 (7.36×); v1 with LMCache &amp; 24 decode graphs 1,841,160 (7.02×); **v2–v4 live** with 11–14 decode graphs **1,935,149 tokens** (7.38 × 262K; 3.4× the 35B's 562,153).
 
 ---
@@ -72,43 +73,48 @@ Shared 3,190-token prefix, official sampling (`temperature=1.0`, `top_p=0.95`, `
 | **160K, +134–135 tok** | — | — | 190.6 | **139.9** |
 | **160K, +415 tok** | — | — | — | **275.9** |
 
+- Actual prompt lengths in the entrance table: **15.1–21.0K** (`16K` row), **59.8–65.9K** (`64K` row), and **149.1–155.1K** tokens (`160K` row).
 - Direct-to-engine v2 vs v3 (`hostmemo`, 8 turns each): 16K +44 tok `36.0 → 32.9 ms`, 64K +45 tok `46.2 → 36.0 ms`, 160K +45 tok `67.1 → 48.5 ms`.
 
 ---
 
 ## Mixed-load anti-stall &amp; eight-agent replay (2026-12-19)
 
-**Short turns and two active decode streams beside a 48K cold prompt:**
+**Test 1 (`mix_load`) — short turns and two active decode streams beside a 48K cold prompt:**
 
 | Chunk : decode rounds | 48K prompt<br>*(s)* | Short turn TTFT<br>*(p50 / p90 / max ms)* | Decode gaps<br>*(p90 / max ms)* | Short calls |
 |---|---:|---:|---:|---:|
-| 0 : 0 *(v1.1)* | 16.7 | 14,496 / 15,995 / 15,995 | 1,399 / 1,486 | 4 |
+| 0 : 0 *(v1.1)* | 16.7 | 13,744 / 15,995 / 15,995 | 1,399 / 1,486 | 4 |
 | 2048 : 0 | 17.7 | 1,108 / 1,241 / 1,294 | 717 / 768 | 11 |
 | **2048 : 3 *(v2–v4)*** | **18.7** | **523 / 747 / 772** | **654 / 756** | **13** |
 | 1024 : 0 | 19.9 | 671 / 832 / 875 | 417 / 428 | 13 |
 | 1024 : 3 | 21.9 | 289 / 454 / 458 | 385 / 422 | 15 |
-| 1024 : 6 | 24.1 | 288 / 497 / 504 | 370 / 421 | 16 |
-| 512 : 2 | 24.2 | 137 / 259 / 261 | 216 / 227 | 16 |
+| 1024 : 6 | 24.1 | 259 / 497 / 504 | 370 / 421 | 16 |
+| 512 : 2 | 24.2 | 128 / 259 / 261 | 216 / 227 | 16 |
 
-**v4 addition — lone-prompt 2,048 chunking + 50 ms late step selection** (short turn every 0.4 s beside a heavy arrival; median ms with p90 and max below):
+With chunking off (`0 : 0`), only 4 short turns fit beside the 48K prompt: `11.5, 13.0, 14.5, 16.0 s` (median `13.74 s`).
+
+**Test 2 (`stall`, v4 addition) — lone-prompt 2,048 chunking + 50 ms late step selection** (short turn every 0.4 s beside a heavy arrival; median ms with p90 and max below):
 
 | Heavy arrival | v3 | + lone 2,048<br>steps | + 50 ms late<br>pick *(v4)* | Heavy first tok<br>*(v3 → v4)* |
 |---|---:|---:|---:|---:|
 | **48K cold text** | 1,230&nbsp;ms<br>*(p90 2,620,<br>max 3,369)* | 530&nbsp;ms<br>*(p90 1,267,<br>max 1,391)* | **382&nbsp;ms**<br>*(p90 636,<br>max 921)* | 15.3 → 16.0&nbsp;s |
 | **Six 2720×1536<br>pictures** | 2,667&nbsp;ms<br>*(p90 4,611,<br>max 5,421)* | 953&nbsp;ms<br>*(p90 2,025,<br>max 2,801)* | **674&nbsp;ms**<br>*(p90 1,709,<br>max 2,779)* | 14.2 → 14.7&nbsp;s |
 
-On the frozen v4 build, the 48K cold-text stall probe read **396 ms** median (p90 608, max 932 ms).
+On the frozen v4 build, the 48K cold-text `stall` probe read **396 ms** median (p90 608, max 932 ms).
 
 **Eight-agent recorded-rhythm replay** (48 calls, 192,293 new prompt tokens, greedy, unique cache salt per arm):
 
 | Arm | All done<br>*(s)* | Sum of calls<br>*(s)* | <1K new<br>*(p50 / p90 s)* | 1K–5K new<br>*(p50 / p90 s)* | ≥5K new<br>*(p50 / p90 s)* |
 |---|---:|---:|---:|---:|---:|
-| Unchunked *(v1.1)* | 84.2 | 597 | 1.03 / 5.72 | 1.86 / 6.12 | **5.83 / 10.14** |
-| 2048 : 3 *(v2)* | 83.3 | 550 | 0.75 / 1.13 | 1.49 / 2.90 | 11.02 / 22.32 |
-| 1024 : 3 | 89.7 | 565 | **0.66 / 0.94** | 2.28 / 8.55 | 18.13 / 36.01 |
-| + DBO min 513 *(v3)* | **78.7** | 540 | 0.61 / 1.46 | 2.05 / 3.36 | 11.04 / 22.76 |
-| v4 test *(lone + late 50 ms)* | 81.0 | 534 | 0.79 / **0.85** | **1.36 / 2.46** | 10.96 / 20.88 |
+| Unchunked *(v1.1)* | 84.2 | 597 | 1.01 / 5.72 | 1.86 / 6.12 | **5.83 / 10.14** |
+| 2048 : 3 *(v2, run 2)* | 83.3 | 550 | 0.72 / 1.13 | 1.49 / 2.90 | 11.02 / 22.32 |
+| 1024 : 3 *(run 2)* | 89.7 | 565 | **0.63 / 0.94** | 2.28 / 8.55 | 18.13 / 36.01 |
+| + DBO min 513 *(v3)* | **78.7** | 540 | **0.59 / 1.46** | 2.05 / 3.36 | 11.04 / 22.76 |
+| v4 test *(lone + late 50 ms)* | 81.0 | 534 | 0.74 / **0.85** | **1.36 / 2.46** | 10.96 / 20.88 |
 | **v4 live** | **78.7** | **533** | 0.77 / 1.73 | 1.69 / 3.63 | 11.75 / 19.03 |
+
+- **Repeat runs:** `2048:3` ran twice (`82.1 / 83.3 s`, `<1K` median `0.83 / 0.72 s`, `≥5K` median `7.71 / 11.02 s`); v3 settings ran twice (`78.7 / 80.1 s`); v4 ran twice (`78.7 / 81.0 s`). Total wall time did not change from v3 to v4, and `≥5K` medians across chunked runs span **7.7 to 11.8 s** (vs `5.8 s` unchunked).
 
 ---
 
@@ -125,7 +131,7 @@ On the frozen v4 build, the 48K cold-text stall probe read **396 ms** median (p9
 | **realjob&nbsp;†** | 281.5 | **371.7** | 158.3 | 252.4 | **511.4** | 253.0 | **770.3** | 514.3 |
 | **chitchat&nbsp;†** | 106.2 | **244.9** | 164.3 | 202.9 | **429.3** | 382.5 | **631.9** | 599.5 |
 
-- `1 req` = per-stream decode tok/s; `4 agg` and `8 agg` = whole-batch aggregate tok/s (TTFT included). † Repeat runs of one build differ by up to ~30% on `realjob` and `chitchat`.
+- `1 req` = per-stream decode tok/s; `4 agg` and `8 agg` = whole-batch aggregate tok/s (TTFT included). † Repeat runs of one build differ by up to ~30% on `realjob` and `chitchat`; on Glimmer's `realjob` at 8 requests, the two repeats read **280 and 749 tok/s** (first cold prompts, second from cache; `514.3` is their mean; at 4 requests, **116 and 390**, mean `253.0`).
 
 ---
 
@@ -140,7 +146,7 @@ On the frozen v4 build, the 48K cold-text stall probe read **396 ms** median (p9
 
 **Adaptive draft depth by batch size and text predictability** (aggregate tok/s across active answers, dedicated decode CUDA graphs per active shape):
 
-| Requests | Text | v3 fixed count | v4 adaptive count | Gain |
+| Requests | Text | v3's count for this text | v4 adaptive count | Gain |
 |---:|---|---:|---:|---:|
 | 1 | English prose | 15 drafts: 133.2 | 7 drafts: **141.7** | +6% |
 | 2 | Code | 7 drafts: 678.6 | 15 drafts: **854.5** | **+26%** |
@@ -156,7 +162,7 @@ On the frozen v4 build, the 48K cold-text stall probe read **396 ms** median (p9
 
 ## Real agent workload, SWA eviction &amp; LMCache (2026-12-19)
 
-- **20 real private bug-fix tasks (8 agents at once, effort high):** both Glimmer and Qwen4-35B-A3B solved **17 of 20** (one unique win each). Glimmer made **717 calls** (58.9M prompt tokens, **97.0% cached**) and emitted **425,087 output tokens** vs 35B's 892 calls / 939,633 output tokens (97.3% cached).
+- **20 real private bug-fix tasks (pre-v1 build at 11:32, 8 agents at once, effort high, one run per task):** both Glimmer and Qwen4-35B-A3B solved **17 of 20** (one unique win each). Glimmer made **717 calls** (58.9M prompt tokens, **97.0% cached**) and emitted **425,087 output tokens** vs 35B's **889 calls / 917,612 output tokens** (97.3% cached). `346,784` of the 35B's tokens came from one task (`prefix_cache`) that both models failed; without it, Glimmer wrote **385,944** against **570,828** (about a third less).
 - **SWA earlier-turn eviction:** during the 20-task run, 18% of follow-up tokens (277,737 / 1,514,272) were re-read—180,255 from the initial 512-token grid and 74,527 in one call after a 180 s pause at ~20% KV pool usage because finished turns left sliding windows in shared LRU.
   - Evicting windows older than the last two turns first cut simulated re-reads **376,543 → 212,201** (+64K/conv: **939,743 → 212,201**; +128K/conv: **1,951,967 → 843,497**). On the cards, an idle 24,677-token conversation stayed cached through **434 turns** of 7 other agents.
 - **LMCache (chunk 1,024, checkpoint every 16th chunk + prompt end):**
@@ -167,7 +173,7 @@ On the frozen v4 build, the 48K cold-text stall probe read **396 ms** median (p9
 
 ## Pictures, long videos &amp; pool-full stress (2026-12-19)
 
-**Pictures per request** (64 costs 0 extra KV blocks vs 32—both start at 5,648 blocks; drawn pictures with per-image codes, all asked codes verified right):
+**Pictures per request** (64 costs 0 extra KV blocks vs 32—both start at 5,648 blocks; drawn pictures with per-image codes, all asked codes verified right; single-request 64×1080p and 48×2720×1536 ran before v1, 64×1080p again on v2, and four concurrent 12×2720×1536 on frozen v4):
 
 | Request | Prompt tokens | Cold read | Cached read |
 |---|---:|---:|---:|
@@ -193,7 +199,7 @@ On the frozen v4 build, the 48K cold-text stall probe read **396 ms** median (p9
 | 36K, 150 numbers × 6 | 43&nbsp;s | 100% | 1 *(3.3 s pause)* | 6,000 / 6,000 |
 | 36K, 150 numbers × 16 | 105&nbsp;s | 100% | 1 *(30.2 s pause)* | 16,950 / 16,950 |
 
-Total: **22,950 / 22,950** exact, 0 crashes (and 7,200 / 7,200 right with 1 preemption on v4).
+Total across all four runs: **24,630 / 24,630** exact (**22,950 / 22,950** in the two runs at 100% pool with preemption), 0 crashes; a follow-up check on the development tree ten minutes before v4's last commit matched **7,200 / 7,200** with 1 preemption.
 
 ---
 

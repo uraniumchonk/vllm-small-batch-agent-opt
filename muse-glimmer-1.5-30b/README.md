@@ -20,7 +20,7 @@ Why these patches exist for this setup:
 
 - **No vLLM release included Glimmer 1.5 on 2026-12-19** → builds on PR #71659 (`23ead69`) with **78 patches: the 49 of the Qwen4-35B-A3B set by relative path, then 29 for Muse Glimmer 1.5**, starting with open draft PR #75696 by `ruanslv` (read 2026-12-20).
 - **Dense 30B over PCIe at M = 1–32** exposes 104 exchanges/step, FlashInfer decode plan GPU waits, oversized DFlash blocks, and un-tuned small-M Marlin launches → cut 8-request step time from **29.2 to 18.5 ms** (live kernels).
-- **Multi-turn coding agents at 16K–262K** hit 512-token prefix rounding, 150–300 ms frontend re-tokenization, 14.5 s head-of-line stalls behind 48K cold reads, and LRU eviction of idle chats by old sliding windows → solved across our five 2026-12-19 versions (v1, v1.1, v2, v3, v4).
+- **Multi-turn coding agents at 16K–262K** hit 512-token prefix rounding, 53–217 ms host work before step 1, 11.5–16.0 s head-of-line stalls behind 48K cold reads, and LRU eviction of idle chats by old sliding windows → solved across our five 2026-12-19 versions (v1, v1.1, v2, v3, v4).
 
 We test no other model, GPU, quantization, or parallel size, and we do not support them. To adapt this to another machine, use [`skills/port-to-your-hardware`](../skills/port-to-your-hardware/SKILL.md).
 
@@ -37,11 +37,11 @@ We test no other model, GPU, quantization, or parallel size, and we do not suppo
 
 | Metric | Before / ref | Glimmer 1.5 30B *(v4)* | Details |
 |---|---|---|---|
-| **Decode step (3.2K)**<br>*(1 / 4 / 8 reqs)* | 20.5 / 25.4 / 29.2&nbsp;ms<br>*(first TP2 setup)* | **15.4 / 18.4 / 18.5&nbsp;ms**<br>*(live kernel set)* | • Full draft vocab in v4 (+7.2% acc vs 64K head)<br>• Agent replay: 15.7 / 19.1 / 19.5 ms at 1 / 4 / 8 |
+| **Decode step (3.2K)**<br>*(1 / 4 / 8 reqs)* | 20.5 / 25.4 / 29.2&nbsp;ms<br>*(first TP2 setup)* | **15.4 / 18.4 / 18.5&nbsp;ms**<br>*(live kernel set)* | • Full draft vocab in v4 (+7.2% acc vs 64K head)<br>• Agent replay: 15.7 / 19.1 / 19.5&nbsp;ms at 1&nbsp;/&nbsp;4&nbsp;/&nbsp;8 |
 | **Small-turn TTFT**<br>*(16K / 64K / 160K, 1 req)* | v1.1 entrance:<br>239&nbsp;/&nbsp;345&nbsp;/&nbsp;—&nbsp;ms | **+45 tok:** 40&nbsp;/&nbsp;51&nbsp;/&nbsp;76&nbsp;ms<br>**+134 tok:** 87&nbsp;/&nbsp;103&nbsp;/&nbsp;140&nbsp;ms | • Direct 1–8 req (+40 tok): −55% to −73%<br>• Exact prefix hits + host memo + token counter |
-| **Short turns beside<br>48K cold read** | 14.50&nbsp;s median<br>*(16.00&nbsp;s max, v1.1)* | **0.38–0.40&nbsp;s median**<br>*(p90 0.61–0.64&nbsp;s, max 0.93&nbsp;s)* | • 2,048 mixed + lone chunks, 3 decode rounds,<br>  50 ms late pick; 48K prompt 15.3 → 16.0 s |
-| **GPU KV pool**<br>*(262K max context)* | 562,153&nbsp;tokens<br>*(35B v2.3)* | **1,935,149&nbsp;tokens**<br>*(7.38 × 262K contexts)* | • FP8 global KV + trimmed decode graphs<br>• 22,950/22,950 exact in 1/6-pool preemption |
-| **Honest trade-off vs 35B** | 35B cold 128K: **~13&nbsp;s**<br>35B replay: **388–408&nbsp;tok/s** | Cold 128K: ~42&nbsp;s<br>Replay: 220&nbsp;tok/s | • Dense 30B vs ~3B active MoE<br>• 20 bug-fix tasks tied 17/20 (half the tokens) |
+| **Short turns beside<br>48K cold read** | mix_load *(v1.1, 4 turns)*:<br>11.5–16.0&nbsp;s *(med 13.7&nbsp;s)*<br>stall *(v3)*: 1.23&nbsp;s med | mix_load *(v2–v4)*: **0.52&nbsp;s med**<br>stall *(v4)*: **0.38–0.40&nbsp;s med**<br>*(p90 0.61–0.64&nbsp;s, max 0.93&nbsp;s)* | • 2,048 mixed + lone chunks, 3 decode rounds,<br>  50&nbsp;ms late pick; 48K prompt 15.3 → 16.0&nbsp;s |
+| **GPU KV pool**<br>*(262K max context)* | 562,153&nbsp;tokens<br>*(35B v2.3: = 2.1 contexts)* | **1,935,149&nbsp;tokens**<br>*(= 7.38 contexts of 262K)* | • FP8 global KV + trimmed decode graphs<br>• 24,630/24,630 across 4 stress runs *(22,950 at 100%)* |
+| **Honest trade-off vs 35B** | 35B cold 131K: **13&nbsp;s**<br>35B replay: **388–408&nbsp;tok/s** | Cold 105K/149K: 38.7/59.0&nbsp;s<br>Replay: 220&nbsp;tok/s | • All 30B vs ~3B active; different req sets; 128K ~49–51&nbsp;s<br>• 20 tasks *(pre&#8209;v1, 1 run)*: 17/20 tied *(~1/3 fewer tok ex shared fail)* |
 
 Full tables and raw-file basis: [`results/README.md`](results/README.md).
 
@@ -104,7 +104,8 @@ Full tables and raw-file basis: [`results/README.md`](results/README.md).
 **vLLM process (v4):**
 
 ```bash
-# PCIe P2P, IPC collectives, and copy-engine DBO prefill overlap
+# Allocator, PCIe P2P, IPC collectives, and copy-engine DBO prefill overlap
+PYTORCH_ALLOC_CONF=expandable_segments:True
 NCCL_P2P_DISABLE=0
 NCCL_P2P_LEVEL=PXB
 NCCL_CUMEM_ENABLE=0
@@ -169,7 +170,7 @@ VLLM_MEOW_ABL_VEC=<converted/openuncensored-v.safetensors>
 - **Keep `VLLM_MEOW_DECODE_GRAPHS` in step with your draft schedule:** every active `(batch, draft_count)` pair in `--speculative-config` and `VLLM_MEOW_DRAFT_SHORT` needs a captured graph; a missing shape falls into the next larger graph (~2.5 ms/step slower).
 - **Keep `VLLM_MEOW_DRAFT_VOCAB` unset unless you re-check OOV on your own traffic:** the 64K pruned head saved ~0.2–0.3 ms/step in v1–v3, but 1.6–2.0% of real agent tokens fell outside it and ended 15-draft runs early; the full draft head gained +7.2% tokens/check and freed 98 MiB/card.
 - **Keep a fresh LMCache L2 folder per model / layout, and keep patch 14 on with `--enable-dbo`:** never share an L2 folder across models or across an unguarded `--enable-dbo` + prefix-caching run. On Glimmer v1 without patch 14 (`VLLM_MEOW_UBATCH_GUARD`, on by default since v1.1), a request hitting blocks another request was filling in the same step read stale KV in **5 of 10 pairs**; we discarded v1's L2 store.
-- **Uncensored switch requires a thinking effort:** OpenUncensored's direction cuts StrongREJECT refusals 57/60 → 3/60 at effort `low` (0.020 benign KL5), but rises to 39/60 when thinking is turned off by our custom template.
+- **Uncensored switch requires a thinking effort:** OpenUncensored's direction cuts StrongREJECT refusals 20/20 → 3/60 at effort `low` (0.020 benign KL5), while with thinking disabled by our custom template refusals move only 57/60 → 39/60.
 
 ---
 
@@ -179,4 +180,4 @@ VLLM_MEOW_ABL_VEC=<converted/openuncensored-v.safetensors>
 - **Tree diff vs production:** **4,530** source files under `vllm/` compared against production's tree — **7 with other code** (E091 from the 35B base and the unpublished research code of the uncensored mode); on LMCache, 3 files differ for Qwen4-only state-group switches left off here ([vLLM details](vllm/pr71659-23ead69/README.md#how-the-series-was-made-and-checked-2026-12-20) · [LMCache details](lmcache/v0.5.6/README.md#how-the-series-was-made-and-checked-2026-12-20)).
 - **Public-tree unit tests &amp; 1-GPU startup:** unit tests without a GPU passed **192 passed, 10 skipped** (plus 3 added upstream tests passed); the built `meow_g15.so` matched production's bytes in 70 cases on one RTX 3090; the patched tree started on **one** RTX 3090, text only (chat, code, tool calls, JSON schema, mixed 18-request matrix, exact prefix hits 40/40).
 - **Not done on the public patched tree:** a start on **two cards**, and pictures or video on it. All two-card benchmarks and multimodal checks on this repo come from production's tree (diffed against the public tree above).
-- **Production frozen-v4 checks (2026-12-19, 2× RTX 3090):** same-step shared prefix 16/16; exact prefix tail 40/40; streamed tool calls, JSON schema (12/12), images (4/4 + 64×1080p + 48×2720×1536), videos (2/2 + 256-frame long clip), LMCache restore (64/64 exact) and 8-way stress (0/6 bad), mixed 18-request matrix (0/18 bad), worst-case multimodal peak (23,584 / 24,124 MiB with two test LMCache servers; live uses one = 276 MiB less), and 1/6-pool preemption stress (7,200/7,200 right on v4; 22,950/22,950 on v2).
+- **Production checks (2026-12-19, 2× RTX 3090):** on frozen v4 — same-step shared prefix 16/16, exact prefix tail 40/40, streamed tool calls, JSON schema (12/12), images (4/4 + four concurrent 12 × 2720×1536 requests), videos (2/2 + 256-frame long clip), LMCache restore (64/64 exact) and 8-way stress (0/6 bad), mixed 18-request matrix (0/18 bad), and worst-case multimodal peak (23,584 / 24,124 MiB with two test LMCache servers; live uses one = 276 MiB less). Single-request 64×1080p and 48×2720×1536 ran before v1 (64×1080p again on v2); 1/6-pool preemption stress matched 24,630/24,630 across four runs on frozen v2 (22,950/22,950 at 100% pool) and 7,200/7,200 on the development tree ten minutes before v4's last commit.

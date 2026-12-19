@@ -8,17 +8,17 @@ Cross-model engineering notes distilled from three generations on **2× RTX 3090
 
 ---
 
-## Why stock datacenter serving stalls below 128 concurrency
+## Why low-concurrency serving hits different bottlenecks
 
-Stock vLLM and SGLang assume hundreds of concurrent requests on NVLink clusters. At 500–1,024+ streams, large GEMMs saturate tensor cores, compute overlaps interconnect traffic, speculative decoding hurts aggregate throughput, and a 150 ms frontend pause disappears behind queueing. Drop to **1–32 active streams** on a PCIe workstation (SMBs, studios, research labs, local multi-agent rigs), and five different bottlenecks dominate the critical path:
+vLLM's own `get_batch_defaults` (`vllm/engine/arg_utils.py`, PR #71659 head) sets `max_num_seqs=1024` on GPUs with ≥70 GiB (A100 excepted) and `256` on other cards under `"TODO: Tune the default values for other hardware"`. Everything below was **measured at 1–8 concurrent requests** on 2× RTX 3090 (neither `llama.cpp`, `SGLang`, nor >8 requests was measured here); we expect smaller versions of the same gaps at 9–128 streams until the GPUs are saturated, and our comparison to high-batch serving is reasoning from those defaults rather than high-batch benchmarks:
 
-| Bottleneck | High batch (500–1,024+, NVLink) | Small batch (1–8 reqs, PCIe) | What solved it across our stacks |
+| Bottleneck | High-batch reasoning<br>*(vLLM defaults: 256–1,024)* | Measured at 1–8 reqs<br>*(2× RTX 3090, PCIe)* | What solved it across our stacks |
 |---|---|---|---|
-| **1. Tiny-M kernels &amp; launches** | Large GEMMs saturate SMs | M = 1–32 exposed launch &amp; sync overhead | Custom small-M GEMM / Marlin plans, fused block ends, no-wait attention plans, CUDA graph buckets |
-| **2. Interconnect** | NVLink hidden behind compute | 80–104 PCIe all-reduces/step naked | GeForce PCIe P2P (~26 GB/s/dir), IPC all-reduce/all-gather, copy-engine DBO, 8-bit partial-sum packing |
-| **3. Speculative decoding** | Disabled (hurts total tok/s) | Primary 2×–5× speed lever | Adaptive draft counts sized to 16/32-row plateaus &amp; live text acceptance; full draft vocab when OOV hurts |
-| **4. Multi-turn startup** | Amortized across long queues | 150–400 ms re-tokenization &amp; grid re-read | Exact last-equal-token prefix hits, host hash/token/template memo, dense prefill CUDA graphs |
-| **5. Mixed-load stalls &amp; KV eviction** | Batches absorb variance | 1 cold 48K prompt freezes 7 agents 15 s; LRU flushes idle chats | 2,048-tok mixed + lone chunking, decode interleaving, 50 ms late step pick, earlier-turn SWA eviction |
+| **1. Tiny-M kernels &amp; launches** | Large GEMMs should saturate SMs | M = 1–32 exposes launch &amp; sync overhead | Custom small-M GEMM / Marlin plans, fused block ends, no-wait attention plans, CUDA graph buckets |
+| **2. Interconnect** | NVLink / large compute hides exchange | 104–139 PCIe all-reduces/step naked *(104 Glimmer, 139 27B)* | GeForce PCIe P2P (~26 GB/s/dir), IPC all-reduce/all-gather, copy-engine DBO, 8-bit partial-sum packing |
+| **3. Speculative decoding** | Less helpful once steps are compute-bound | 1.6 to 8.7 tokens a step, by text | Adaptive draft counts sized to 16/32-row plateaus &amp; live text acceptance; full draft vocab when OOV hurts |
+| **4. Multi-turn startup** | Amortized across deeper queues | 53–217 ms host work before step 1 &amp; grid re-read | Exact last-equal-token prefix hits, host hash/token/template memo, dense prefill CUDA graphs |
+| **5. Mixed-load stalls &amp; KV eviction** | Deep batches absorb variance | Short turns waited 11.5–16.0 s beside 48K cold read; LRU flushed idle chats | 2,048-tok mixed + lone chunking, decode interleaving, 50 ms late step pick, earlier-turn SWA eviction |
 
 ---
 
@@ -46,12 +46,12 @@ Stock vLLM and SGLang assume hundreds of concurrent requests on NVLink clusters.
 Agent loops commonly send 16K–160K of cached conversation history plus only 30–200 new tokens (a tool result or short follow-up). Two hidden costs dominate:
 
 - **Prefix-grid rounding:** a 512- or 1,600-token prefix block forces the engine to recompute half a block on average every turn. Fine 64-token hits (`E031` on 27B: p50 TTFT 796 → 230 ms) and exact last-equal-token hits (`VLLM_MEOW_SWA_PARTIAL=1` on Glimmer: −55% to −73% direct TTFT across 1–8 parallel agents) eliminate tail recomputation.
-- **Host-side re-work:** Jinja template rendering, re-tokenizing 160K prompts, and recomputing block hashes cost 100–300 ms on CPU before GPU step 1 starts. Memoizing unchanged conversation segments, block hashes, and packed token IDs (`tokmemo,hostmemo`) plus 21 prefill CUDA graph sizes cut Glimmer's 16K / 64K / 160K (+45 tok) entrance TTFT to **40 / 51 / 76 ms**.
+- **Host-side re-work:** Jinja template rendering, re-tokenizing long prompts, and recomputing block hashes measured **53 to 217 ms** before GPU step 1 on Glimmer v1.1 entrance (16K and 64K contexts). Memoizing unchanged conversation segments, block hashes, and packed token IDs (`tokmemo,hostmemo`) plus 21 prefill CUDA graph sizes cut 199–402 ms entrance turns on 16K and 64K contexts to 40–103 ms (**40 / 51 / 76 ms** for +45 tokens across 15K–155K contexts on v4).
 
 ## 5. Anti-stall mixed scheduling &amp; tiered cache eviction
 
-- **Never let one cold prompt monopolize the GPU.** At 1–8 streams, a single 48K cold read takes 15–17 s and freezes every other agent if scheduled in 4,096-token chunks without decode interleaving (Glimmer v1.1: short turns waited 14.50 s median, 16.00 s max).
-  - Capping both mixed and lone prompt steps to 2,048 tokens, interleaving 3 decode rounds, and picking the next step 50 ms before the running step finishes (`VLLM_MEOW_MIX_CHUNK=2048`, `VLLM_MEOW_MIX_ROUNDS=3`, `VLLM_MEOW_MIX_ALONE=1`, `VLLM_MEOW_LATE_MS=50`) cut short-turn median stalls beside a 48K cold read to **0.38–0.40 s** (max 0.93 s) and improved total wall time on an 8-agent replay (84.2 → 78.7 s).
-  - Trade-off: large cold prompts (>5K new tokens) wait longer for their own first token (~11 s vs 5.8 s) when competing with active short turns.
+- **Never let one cold prompt monopolize the GPU.** At 1–8 streams, a single 48K cold read takes 15–17 s. In `mix_load` without mixed-load chunking (Glimmer v1.1), only 4 short turns fit beside a 48K cold read and waited **11.5 to 16.0 s** (median 13.7 s).
+  - Capping mixed prompt steps to 2,048 tokens with 3 decode rounds (`VLLM_MEOW_MIX_CHUNK=2048`, `VLLM_MEOW_MIX_ROUNDS=3`, v2–v4) dropped `mix_load` short-turn median TTFT to **0.52 s** (max 0.77 s, 13 turns). In a separate `stall` probe (short turn every 0.4 s beside a 48K cold arrival), adding lone-prompt chunking (`VLLM_MEOW_MIX_ALONE=1`) and 50 ms late step pick (`VLLM_MEOW_LATE_MS=50`, v4) dropped median stalls from **1.23 s** (v3) to **0.38–0.40 s** (max 0.93 s).
+  - Trade-off: in an 8-agent recorded-rhythm replay, total wall time ran 84.2 s (v1.1) → 82.1 / 83.3 s (`2048:3`) → 78.7 / 80.1 s (v3) and 78.7 / 81.0 s (v4; no change v3 → v4), while ≥5K cold prompts waited 7.7 to 11.8 s median vs 5.8 s unchunked.
 - **Evict obsolete sliding windows before idle conversations.** In sliding-window models, every finished turn leaves behind window blocks that plain LRU treats as fresh; 50–100 turns of active agents can evict an idle 75K conversation at 20% KV usage. Evicting sliding windows older than the last two turns first cut simulated re-reads 376,543 → 212,201 tokens (939,743 → 212,201 at +64K) and let an idle 24.7K conversation survive 434 turns of 7 other agents.
 - **Checkpoint non-attention states in LMCache &amp; isolate layouts.** Store recurrent/sliding-window/drafter states only every `K` chunks (e.g., `LMCACHE_MEOW_CKPT_K=16`) plus the prompt's last full chunk, set `kv_load_failure_policy=recompute`, and **always empty or separate LMCache L2 directories whenever KV grouping or draft layout changes** (cached recurrent states depend on draft count, and LMCache keys do not encode it).
