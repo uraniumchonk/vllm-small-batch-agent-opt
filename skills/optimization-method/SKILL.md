@@ -1,6 +1,6 @@
 ---
 name: optimization-method
-description: Load when you plan or run an optimization experiment on an inference engine for one model, or study how the patches in this repo were made. The research loop as we ran it for Qwen3.8-27B (baseline, step anatomy, hypothesis card, patch behind an environment switch whose off state is upstream, CPU and unit tests, GPU A/B on a test instance, numeric validation, staged deploy with dry-run, apply and rollback, run record), the rules we kept, the run record format and the dead-end log.
+description: Load when you plan or run an optimization experiment on an inference engine for one model, or study how the patches in this repo were made. The research loop as we ran it for Qwen3.8-27B, Qwen4-35B-A3B and Muse Glimmer 1.5 30B (baseline, step anatomy, hypothesis card, patch behind an environment switch whose off state is upstream, CPU and unit tests, GPU A/B on a test instance, numeric validation, staged deploy with dry-run, apply and rollback, run record), the rules we kept, the run record format and the dead-end log.
 ---
 
 # Optimization method
@@ -136,6 +136,29 @@ Loop back from step 2 or 3 with the next largest item. Our order of gains is the
     carries research code with its switches off (E105b, E105d, E105e, E105j, E105l, E105m);
     publishing it with cards that say "off in production" kept the patched tree equal to the
     production tree line for line.
+
+- 2026-12-19, Muse Glimmer 1.5 30B (E112, [cards](../../muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md)): a model released the day before went into
+  production at 13:33 and had four further versions by 20:11. What held:
+  - **Bring the old set along first.** The new model ran on the same engine base, so the 49 patches of
+    the 35B applied as they were; what did not fit the model stayed switched off.
+  - **Order: correct, then kernels, then the scheduler.** The kernels took a step at eight requests from
+    29.2 to 18.5 ms. For agents the scheduler gave more: the median first token of a short turn beside
+    a long prompt went from 14.5 to 0.52 s.
+  - **Send what your users send together, together.** Every single-request check passed while 5 of 10
+    pairs that met in one step read stale blocks. The probe that found it sends two requests with one
+    long beginning and asks for a number from the part computed last.
+  - **Replay recorded calls through the engine's own cache manager on the CPU.** It showed why an idle
+    conversation was gone from a pool that was not full, and compared eviction rules without a GPU:
+    376,543 to 212,201 tokens read again over 717 calls.
+  - **Compare settings inside the same running answers.** A settings file the engine re-reads
+    (`VLLM_MEOW_TUNE`) changes the draft count every second while the same texts are being written. The
+    arms then share text, context and machine state.
+  - **Freeze every version as a folder with its settings**, and keep the switch back to the one before
+    it tested. A stale-KV fault also means that the external store of the faulty version is emptied.
+  - **Re-measure an old win on the new model.** The shortened draft vocabulary that helped the 35B
+    (E105c) was dropped in the fifth version: on agent text 1.6% to 2.0% of the tokens lay outside the
+    list and ended long drafts early; the whole head gave 7% more tokens per step for 1% to 1.6% more
+    time.
 
 ## Records
 

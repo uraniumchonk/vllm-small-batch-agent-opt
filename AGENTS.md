@@ -1,24 +1,42 @@
 # AGENTS.md
 
-Entry point for coding agents. This repo holds model-specific patches for
-[vLLM](https://github.com/vllm-project/vllm) and [LMCache](https://github.com/LMCache/LMCache),
-one Qwen model at a time, plus the method we used to make and measure them.
+Entry point for coding agents. This repo holds patches for
+[vLLM](https://github.com/vllm-project/vllm) and [LMCache](https://github.com/LMCache/LMCache)
+that make one machine serve a few agents fast: 1 to 8 requests at a time, long conversations, many
+small turns, two GPUs without NVLink. They are made for one model at a time and come with the method
+we used to make and measure them. Muse Glimmer 1.5 30B is the model in our production; the two Qwen
+sets before it stay here with their numbers.
 
 - It is a small, specialized project and an index, not a fork. Each patch set is made for
   one model on one rig and makes no attempt at generality. Other models, GPUs,
   quantizations or parallel sizes are untested and we do not support them. Porting to
   them is your own work: the port route below gives the method and the constants to
   re-derive.
+- Our servers run at most 8 requests at once (the 27B 4), and the numbers here are for that range. For
+  a server with dozens of users at once, start from upstream vLLM.
 - Patches are kept per model, per engine, per engine version. A patch is a `git diff`
   against the untouched files of an upstream release tag.
 
 | Model | Folder | Engine version | Patches | Status |
 |---|---|---|---|---|
-| Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053; E058; E059 (uncensored switch, with its direction file) | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 and E059 since 2026-11-29) |
-| | | LMCache 0.5.6 | E014, E030, E033, E034, E062 (+ kv_probe, test only) | in our production since 2026-11-04, with vLLM 0.33.0 (E030 and E033 since 2026-11-13, E034 since 2026-11-14, E062 since 2026-12-02) |
+| Muse Glimmer 1.5 30B (dense; 39 sliding-window and 13 global attention layers), NVFP4, FP8 KV on the global layers, DFlash-2 drafter with 3 to 15 drafts by request count, 2× RTX 3090, TP2 | [muse-glimmer-1.5-30b](muse-glimmer-1.5-30b/README.md) | vLLM PR #71659 head 23ead69 | the Qwen4-35B-A3B set (49, by relative path), then E112-01 to E112-29; the model file is that of vLLM PR #75696 | **in our production since 2026-12-19 13:33**, in its present form since 20:11 that day |
+| | | LMCache 0.5.6 | the Qwen4-35B-A3B set (9, by relative path), then E112 window checkpoints and E112 sub-paged attention views | in our production since 2026-12-19 13:33 |
+| Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053; E058; E059 (uncensored switch, with its direction file) | in our production from 2026-11-04 to 2026-12-05 (E031 from 2026-11-13, v2 from 2026-11-28, E058 and E059 from 2026-11-29) |
+| | | LMCache 0.5.6 | E014, E030, E033, E034, E062 (+ kv_probe, test only) | in our production from 2026-11-04 to 2026-12-05, with vLLM 0.33.0 (E030 and E033 from 2026-11-13, E034 from 2026-11-14, E062 from 2026-12-02) |
 | | | vLLM 0.28.0 | E003 | A/B tested 2026-11-03; superseded by 0.33.0 |
-| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + PLE table (official BF16 since 2026-12-14, FP8 before), MTP (v2 to v2.3: 4 probabilistic drafts at 1–2 requests, 2 from 3 up; v1: 3 greedy drafts at 1–2 requests), 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build); E059 (uncensored switch, with its direction file, 2026-12-06); v2 (2026-12-11): E100, E105a–n, E106, research tools among them off; v2.1 (2026-12-12): E106 completion, E106c, E106 head fix; v2.2 (2026-12-12): E106f, E106g (engine-exit fixes); v2.3 (2026-12-13): E106h (B4 side blocks) | in our production since 2026-12-05, v2 since 2026-12-11 09:51, v2.1 since 2026-12-12 06:18, v2.2 since 2026-12-12 10:20, v2.3 since 2026-12-13 00:28 (a first v2 run, 06:05–07:54, was rolled back: v1 and v2 read each other's state from one LMCache store, whose key does not carry the draft count; the store is now emptied at every switch between builds) (the switches in its model README; production runs E059's mode through unpublished research code, E079) |
-| | | LMCache 0.5.6 | the Qwen3.8-27B set + E041, E078, E084, E085 | in our production since 2026-12-05 |
+| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + PLE table (official BF16 since 2026-12-14, FP8 before), MTP (v2 to v2.3: 4 probabilistic drafts at 1–2 requests, 2 from 3 up; v1: 3 greedy drafts at 1–2 requests), 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build); E059 (uncensored switch, with its direction file, 2026-12-06); v2 (2026-12-11): E100, E105a–n, E106, research tools among them off; v2.1 (2026-12-12): E106 completion, E106c, E106 head fix; v2.2 (2026-12-12): E106f, E106g (engine-exit fixes); v2.3 (2026-12-13): E106h (B4 side blocks) | in our production from 2026-12-05 to 2026-12-19 13:33, v2 from 2026-12-11 09:51, v2.1 from 2026-12-12 06:18, v2.2 from 2026-12-12 10:20, v2.3 from 2026-12-13 00:28 (a first v2 run, 06:05–07:54, was rolled back: v1 and v2 read each other's state from one LMCache store, whose key does not carry the draft count; the store is now emptied at every switch between builds) (the switches in its model README; production ran E059's mode through unpublished research code, E079) |
+| | | LMCache 0.5.6 | the Qwen3.8-27B set + E041, E078, E084, E085 | in our production from 2026-12-05 to 2026-12-19 13:33 |
+
+What the Muse Glimmer 1.5 set did on our rig (2026-12-19; details in
+[results](muse-glimmer-1.5-30b/results/README.md)): decode step at 1/4/8 requests with 3.2K tokens of
+context 20.5 / 25.4 / 29.2 ms on the first two-card set-up (the 35B set and patches 01 to 04) →
+15.4 / 18.4 / 18.5 ms with the kernels production runs. Support for the model is
+patch 01 itself; no number without patches was taken. First token of short turns while a 48K-token
+prompt is read, median: 14.5 s with vLLM's scheduling → 0.52 s (patches 19 and 21). First token of a
+turn with 44 or 45 new tokens, one request, through our gateway: 40 / 51 / 76 ms at 16K / 64K / 160K
+tokens of context (median of 8). KV pool 1,935,149 tokens at a 262,144-token context limit. On the
+six-type suite at one request it was faster than the 35B on numeric text (981.7 against 649.4 tok/s)
+and slower on the other five (prose 109.2 against 257.0); those runs are eight days apart.
 
 What the Qwen3.8-27B set did on our rig (one request, greedy; details in
 [results](qwen3.8-27b/results/README.md)): decode step 25.11–26.03 ms on unpatched vLLM
@@ -30,7 +48,7 @@ unpatched engine read 27.10–27.47 ms and E003, E005 and E006a/b/c 19.74–19.9
 393,229 → 466,666 tokens (start-log readings; 486,666 with v1), LMCache L2 bytes −43%
 with E014; prefix hits on a 64-token grid with E031 (agent turns with a fixed system
 prompt and tools, 29.5K tokens: TTFT p50 796 → 230 ms). Whole-stack benchmark tables live in
-[vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes).
+[vllm-small-batch-agent-notes](https://github.com/uraniumchonk/vllm-small-batch-agent-notes).
 
 What the Qwen4-35B-A3B set did on the same rig (2026-12-05, aggregate tok/s at 1/2/4/8
 requests, one run per level; details in [results](qwen4-35b-a3b/results/README.md)): 125.1 /
@@ -44,7 +62,7 @@ KV pool 561,182 tokens (v1 584,403). v2.1 against v2 (2026-12-12, one session, s
 81 requests): 408.2 vs 399.4 decode tok/s at 1 request (+2.2%, 95% interval −0.4% to +4.9%,
 includes zero), step 8.068 vs 8.110 ms; per stream at 4 requests 225.8 vs 217.5 (+3.8%,
 +1.6% to +6.1%); 0 errors in 81 requests per pass. v2.2 (2026-12-12 10:20 to 2026-12-13 00:27) is v2.1
-plus two engine-exit fixes; v2.3 (live since 2026-12-13 00:28) is v2.2 plus E106h, with which a
+plus two engine-exit fixes; v2.3 (from 2026-12-13 00:28) is v2.2 plus E106h, with which a
 request that computes its prompt holds about its prompt's KV blocks plus a fixed number instead of
 about twice. Neither was timed; KV pool 562,153 tokens at the start of each.
 
@@ -106,17 +124,20 @@ Pick one route, load its skill, and follow it.
 Read order for any route:
 
 1. This file.
-2. The model README: [qwen3.8-27b/README.md](qwen3.8-27b/README.md) or
-   [qwen4-35b-a3b/README.md](qwen4-35b-a3b/README.md) (scope, rig, flags, patch summary, last
-   check).
-3. The version folder's cards: [vllm/v0.33.0](qwen3.8-27b/vllm/v0.33.0/README.md),
+2. The model README: [muse-glimmer-1.5-30b/README.md](muse-glimmer-1.5-30b/README.md),
+   [qwen4-35b-a3b/README.md](qwen4-35b-a3b/README.md) or
+   [qwen3.8-27b/README.md](qwen3.8-27b/README.md) (scope, rig, flags, patch summary, last check).
+3. The version folder's cards: for Muse Glimmer
+   [vllm/pr71659-23ead69](muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md) and
+   [lmcache/v0.5.6](muse-glimmer-1.5-30b/lmcache/v0.5.6/README.md); for the 27B [vllm/v0.33.0](qwen3.8-27b/vllm/v0.33.0/README.md),
    [vllm/v0.28.0](qwen3.8-27b/vllm/v0.28.0/README.md),
    [lmcache/v0.5.6](qwen3.8-27b/lmcache/v0.5.6/README.md); for the 35B
    [vllm/pr71659-23ead69](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) and
    [lmcache/v0.5.6](qwen4-35b-a3b/lmcache/v0.5.6/README.md).
 4. The route's skill, then the references it names.
 5. Before you compare any number with ours: [skills/measurement](skills/measurement/SKILL.md)
-   and the model's results page ([qwen3.8-27b](qwen3.8-27b/results/README.md),
+   and the model's results page ([muse-glimmer-1.5-30b](muse-glimmer-1.5-30b/results/README.md),
+   [qwen3.8-27b](qwen3.8-27b/results/README.md),
    [qwen4-35b-a3b](qwen4-35b-a3b/results/README.md)).
 
 ## Answering questions
@@ -143,6 +164,10 @@ and a wrong answer sounds as sure as a right one. Answer from the repo:
 | What does this layer, flag or backend do here? | [engine-internals](skills/engine-internals/SKILL.md) index, then its reference |
 | Is my number comparable to yours? | [measurement](skills/measurement/SKILL.md) rules, [traps](skills/measurement/references/traps.md) |
 | Can my GPUs do peer-to-peer without NVLink, and what is it worth? | [hardware/pcie-p2p.md](hardware/pcie-p2p.md) |
+| Why does a short request wait for seconds while somebody's long prompt is read? | [Glimmer card G](muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md#g-long-prompts-beside-short-turns-19-21-23-27-28) |
+| Why is an idle conversation gone from the prefix cache, and are prefix hits safe with `--enable-dbo`? | [Glimmer card F](muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md#f-prefix-cache-for-a-model-with-sliding-windows-13-14-15-18) |
+| How many drafts for how many requests? | [Glimmer card D](muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md#d-how-many-drafts-20-22-29) |
+| What can be saved on the exchange between two cards? | [Glimmer card B](muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md#b-two-cards-without-nvlink-04-07-08-25), [07-multi-gpu-communication](skills/engine-internals/references/07-multi-gpu-communication.md) |
 | How do I serve a normal and an uncensored model name from one process? | the E059 cards ([27B](qwen3.8-27b/vllm/v0.33.0/README.md#e059-per-request-refusal-direction-removal-uncensored-mode), [35B](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#e059-per-request-refusal-direction-removal-uncensored-mode-redone-for-qwen4)) and [Serving the uncensored switch](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#serving-the-uncensored-switch-two-model-names-one-process) |
 
 **Assume you do not know.** Treat your own knowledge of kernels and GPU features as
@@ -196,6 +221,19 @@ Answers that memory gets wrong on this stack, all measured:
   pattern (two requests with a shared cached prefix ending inside a block in one schedule call).
   E106 card; upstream fixed the same race in vLLM #69899.
 
+- "Prefix caching and microbatches work together." With `--enable-dbo` every layer runs one half of a
+  step before the other, so a request can hit blocks that a request of the other half has yet to
+  write. On Muse Glimmer 1.5 (2026-12-19) 5 of 10 pairs of requests sent together answered from stale
+  keys and values, without an error; patch 14 makes such a hit wait one step.
+- "An idle conversation stays cached until the pool is full." With sliding-window layers every finished
+  turn leaves window blocks behind; in plain LRU order those of about 50 turns pushed an idle
+  conversation out of a pool that was 20% to 30% in use (patch 13).
+- "A step's time grows evenly with its tokens." The 4-bit products run 64 rows at a time: 2,080 rows
+  took 627 ms, 2,048 rows 592 ms (patch 25).
+- "A good drafter should draft as much as it can." Inside the same running answers two requests of code
+  ran at 854 tok/s with 15 drafts and 679 with 7; three of English prose at 441 with 4 and 399 with 7
+  (2026-12-19, patches 20 and 29).
+
 ## Repo map
 
 ```
@@ -211,8 +249,9 @@ scripts/check-upstream.sh               apply one version folder to the upstream
 <model>/<engine>/v<X.Y.Z>/series        patch file names in apply order (# starts a comment); a name may be a relative path into another model's folder of the same engine version
 <model>/<engine>/v<X.Y.Z>/*.patch       git diffs against the untouched upstream files of that tag
 <model>/<engine>/v<X.Y.Z>/README.md     one card per patch
-<model>/<engine>/v<X.Y.Z>/ext/          sources built beside the series, not applied by apply.sh (v0.33.0: ext/meow_wc/ for E053, since 2026-11-28; pr71659-23ead69: ext/meow_gdn_split/ for E105f, since 2026-12-11)
-<model>/<engine>/v<X.Y.Z>/directions/   direction files that E059 loads (VLLM_MEOW_ABL_VEC), with the 27B's extraction script (2026-12-06)
+<model>/<engine>/v<X.Y.Z>/ext/          sources built beside the series, not applied by apply.sh (v0.33.0: ext/meow_wc/ for E053, since 2026-11-28; the 35B's pr71659-23ead69: ext/meow_gdn_split/ for E105f, since 2026-12-11; Muse Glimmer's: ext/marlin/ for patch 04, since 2026-12-20)
+<model>/<engine>/v<X.Y.Z>/directions/   direction files that E059 loads (VLLM_MEOW_ABL_VEC), with the 27B's extraction script (2026-12-06); Muse Glimmer's holds a converter and no file
+<model>/<engine>/<version>/templates/   the chat template we serve with (Muse Glimmer)
 <model>/<engine>/v<X.Y.Z>/THIRD-PARTY-LICENSES  source and license of third-party code and files in that folder
 <model>/<engine>/v<X.Y.Z>/test-only/    patches used only for testing, not in series
 <model>/results/README.md               every experiment: question, outcome, deciding numbers
@@ -233,6 +272,7 @@ Paths inside the patches are relative to the package root (`a/vllm/...`,
 also the `site-packages` directory of the installed PyPI wheel.
 
 ```bash
+scripts/apply.sh muse-glimmer-1.5-30b/vllm/pr71659-23ead69 /path/to/checkout --check  # a checkout of PR head 23ead69
 scripts/apply.sh qwen3.8-27b/vllm/v0.33.0 /path/to/site-packages --check   # CLEAN / APPLIED / CONFLICT
 scripts/apply.sh qwen3.8-27b/vllm/v0.33.0 /path/to/site-packages           # apply the whole series
 scripts/check-upstream.sh qwen3.8-27b/vllm/v0.33.0                          # every line must read OK
@@ -274,6 +314,12 @@ scripts/apply.sh qwen4-35b-a3b/vllm/pr71659-23ead69 /path/to/checkout --check  #
   series does not (card). `VLLM_MEOW_GDN_SPLIT=1` (E105f) needs `_meow_gdn_split.so` built from
   `qwen4-35b-a3b/vllm/pr71659-23ead69/ext/meow_gdn_split/` first; `VLLM_MEOW_DRAFT_VOCAB`
   (E105c) needs your own token list.
+  2026-12-20, Muse Glimmer 1.5 (E112-01 to E112-29): 01 to 03, 09 to 12 and 16 have no switch. 14 is
+  on by default (`VLLM_MEOW_UBATCH_GUARD=0` turns it off), and so is one part of 08
+  (`VLLM_MEOW_GLIMMER_MERGE=0`). 13 and 18 act with `VLLM_MEOW_SWA_TURN`, 21 and 23 with
+  `VLLM_MEOW_MIX_CHUNK`, 28 with `VLLM_MEOW_LATE_MS`, 29 inside `VLLM_MEOW_DRAFT_SHORT`; 17 and 26
+  are parts of `VLLM_MEOW_TURN`. The others are off until their switch is set (table in its version
+  README).
 
 ## How patches are checked
 
@@ -311,6 +357,12 @@ scripts/apply.sh qwen4-35b-a3b/vllm/pr71659-23ead69 /path/to/checkout --check  #
   changed our v2.2 production tree. With its switches unset nothing changes; with them set the
   CPU arms had the same chunks, store ops, stored state positions and restored tokens per request
   (100 PASS, 0 FAIL; card).
+- 2026-12-20: the Muse Glimmer 1.5 series: vLLM 78 patches (the 35B's 49, then 29), LMCache 11 (9,
+  then 2). `apply.sh` on clean upstream files 78 of 78 and 11 of 11, `check-upstream.sh` all OK.
+  Against the tree production runs, 4,530 source files: 7 with other code or kernel comments (E091 and
+  the unpublished research code of the uncensored mode), the rest equal apart from comments and patch
+  ids in log lines. Unit tests without a GPU 192 passed, 10 skipped; the patched tree answered on
+  one RTX 3090, text only. It was not started on two cards (version README, "How the series was made").
 - Every series applies with zero fuzz to its upstream tag (`check-upstream.sh`). The
   model README gives the date of the last check and whether the patched files equal the
   ones our production engine runs. Checked 2026-11-07: vLLM 0.33.0 wheel, 7 files;
@@ -404,6 +456,6 @@ Every file here is read by other agents; write facts only.
   Python 3.12.3; LMCache 0.5.6 declares Python below 3.14.
 
 License: Apache-2.0, the license of vLLM and LMCache; the original code keeps its
-authors' copyright. The notes repo (vllm-hybrid-mamba-notes) is MIT and holds numbers and
+authors' copyright. The notes repo (vllm-small-batch-agent-notes) is MIT and holds numbers and
 links; patch code stays here under Apache-2.0. Patches were written with AI coding agents and reviewed, tested and
 measured by us; each card names who wrote it.

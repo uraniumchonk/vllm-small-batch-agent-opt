@@ -14,6 +14,9 @@ Each entry: what happened, how large it was, what to do. Experiment ids point to
 | Prompt length (E003) | mixed tokens per step 3.07 at 512 tokens vs 2.49 at 300 | compare only runs with the same `--max-tokens` |
 | Engine version changes target numerics (E004) | greedy text 0.33 vs 0.28: 2/6 identical | validate an upgrade with logits (rule 8), not text identity |
 
+| Same prompt sent twice at temperature 0 (2026-12-20, Muse Glimmer 1.5, one card) | the second run read its beginning from the prefix cache and wrote another text; under a fresh `cache_salt` per request three repeats were equal bit for bit | give every request of an exactness check its own `cache_salt`, and test hits in a check of their own |
+| A setting compared in two separate runs of generated text (2026-12-19) | draft counts at three requests of prose: 376 and 372 tok/s in one pass, 399 and 441 in a later one, where four drafts at three requests had a CUDA graph of their own (step 18.0 → 15.5 ms) | change the setting inside the same running answers, and make sure that every arm has its graphs |
+
 ## Profilers and tracing
 
 - nsys `--cuda-graph-trace=node`: spec step 27.6 → 35.7 ms, no-spec 14.2 → 14.3 ms

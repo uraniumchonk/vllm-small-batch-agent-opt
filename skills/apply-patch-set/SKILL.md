@@ -1,11 +1,13 @@
 ---
 name: apply-patch-set
-description: Load when you apply a model folder of this repo (for example qwen3.8-27b/vllm/v0.33.0 or qwen3.8-27b/lmcache/v0.5.6) to an installed engine or a source checkout. Covers matching the version, backing up, apply.sh check and apply, setting the switches, confirming each patch from its log line, the numeric check against the unpatched engine, and rollback.
+description: Load when you apply a model folder of this repo (for example muse-glimmer-1.5-30b/vllm/pr71659-23ead69 or qwen3.8-27b/lmcache/v0.5.6) to an installed engine or a source checkout. Covers matching the version, backing up, apply.sh check and apply, setting the switches, confirming each patch from its log line, the numeric check against the unpatched engine, and rollback.
 ---
 
 # Apply a patch set
 
-The patch sets are made for Qwen3.8-27B + DFlash2 on 2× RTX 3090
+Each patch set is made for one model on 2× RTX 3090: Muse Glimmer 1.5 30B
+([scope](../../muse-glimmer-1.5-30b/README.md)), Qwen4-35B-A3B
+([scope](../../qwen4-35b-a3b/README.md)) or Qwen3.8-27B
 ([scope](../../qwen3.8-27b/README.md)). On another model or GPU, read
 [port-to-your-hardware](../port-to-your-hardware/SKILL.md) first. Commands below run from
 the repo root.
@@ -18,7 +20,9 @@ the repo root.
 - The tree root is the directory that contains `vllm/` or `lmcache/`: the
   `site-packages` of the installed wheel, or a source checkout at the tag.
 - vLLM and LMCache are separate folders; apply each to its own package. Our production
-  runs [vllm/v0.33.0](../../qwen3.8-27b/vllm/v0.33.0/README.md) together with
+  runs [vllm/pr71659-23ead69](../../muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md) with
+  [lmcache/v0.5.6](../../muse-glimmer-1.5-30b/lmcache/v0.5.6/README.md) for Muse Glimmer 1.5 since
+  2026-12-19. Before that it ran [vllm/v0.33.0](../../qwen3.8-27b/vllm/v0.33.0/README.md) together with
   [lmcache/v0.5.6](../../qwen3.8-27b/lmcache/v0.5.6/README.md) for the 27B, and
   [vllm/pr71659-23ead69](../../qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) with
   [lmcache/v0.5.6](../../qwen4-35b-a3b/lmcache/v0.5.6/README.md) for Qwen4-35B-A3B.
@@ -26,8 +30,9 @@ the repo root.
   commit id, and the tree root is a source checkout at that commit (we ran it on the
   precompiled library of the PR's merge base; E065a exists for that). Its switches are in
   the model README and on the cards, not in the tables of section 3.
-- A `series` line may be a relative path into another model's folder (the 35B LMCache
-  series starts with the 27B patches). Keep both folders; `apply.sh` and
+- A `series` line may be a relative path into another model's folder: the Muse Glimmer vLLM series
+  starts with the 35B's 49 patches, its LMCache series with 4 of the 35B and 5 of the 27B. Keep all
+  three model folders; `apply.sh` and
   `check-upstream.sh` follow the path.
 - LMCache 0.5.6 under torch 2.14: the PyPI wheel's CUDA extension fails to import and
   LMCache falls back to plain torch copies. Build 0.5.6 from the PyPI sdist against your
@@ -145,6 +150,24 @@ speculative config are in the
 - E014 without `--separate-object-groups` on the server reads the null block id as
   block 0, which is wrong data. Start the server with the flag before setting K.
 
+Muse Glimmer 1.5 (2026-12-20): the switches, one block to copy and the full command are in
+[its version README](../../muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md#production-settings). Before the first start:
+
+- `VLLM_MEOW_MARLIN_G15=<meow_g15.so>` needs the library built from `ext/marlin/` (19 s) and
+  `VLLM_MEOW_MARLIN_PLANS=<plans.json>` plans measured on your GPU; ours are for the 82 SMs of a 3090.
+  A library that fails to load turns itself off with a log line.
+- `VLLM_MEOW_ABL_VEC=<file>` needs a direction file made by `directions/make_direction_file.py`. Leave it
+  unset when you do not want the uncensored switch.
+- `VLLM_MEOW_TURN=...,hostmemo` runs the chat template of the server outside jinja2's sandbox. Use it
+  with a template you trust.
+- `VLLM_MEOW_DECODE_GRAPHS` lists, per query length (drafts + 1), the request counts that get a CUDA
+  graph. Rewrite it when you change the draft schedule or `VLLM_MEOW_DRAFT_SHORT`: a count that is not
+  listed pads up to the next larger graph and pays for its rows. Unset captures all of them.
+- Start LMCache with an empty store folder of its own. Without patch 14, or with
+  `VLLM_MEOW_UBATCH_GUARD=0`, prefix caching under `--enable-dbo` can store wrong keys and values.
+- The LMCache server needs room of its own on the cards (430 MiB each here). We give vLLM's pool as
+  `--kv-cache-memory-bytes`, sized for two 24 GB cards; size it for yours.
+
 ## 4. Confirm each patch
 
 Start the engine and read its start log. A missing line means the patch is not active,
@@ -169,6 +192,19 @@ whatever the step time says.
 | PCIe IPC | `Using ['FLASHINFER_PCIE_IPC', 'CUSTOM', 'PYNCCL'] all-reduce backends` | only `CUSTOM, PYNCCL`: the variable is not in the engine's environment |
 | E105h, E105k, E105n, E105i (35B v2) | per rank `E105 exact head on:`, `E105 IPC all-gather on:` then `E105 IPC all-gather check: 16 eager calls, 0 differ`, `E105 AR+combine on (VLLM_MEOW_AR_COMBINE=1`; once `E105 MTP fc_embedding / fc_hidden replicated` | `E105 exact head off:` or `E105 IPC all-gather off:` name the reason; a nonzero spin-out count in an AR+combine check line |
 | E059 | per rank: `E059 residual-direction removal on:` (27B) or `E059 direction removal on:` (35B), then `E059 runner: per-request alpha buffer on` | no such lines with the variable set: it did not reach the workers. Then check the modes: the plain model name must refuse with a client-sent flag, the second name must not, and the first request of the other mode must report 0 cached tokens |
+
+Muse Glimmer 1.5 (2026-12-20):
+
+| Patch | Line to find | If it is missing or wrong |
+|---|---|---|
+| E112-04 | `Copy-engine all-reduce in use: first call` (at the first split prompt step), `E112 Marlin launch library on:` | `E112 Marlin launch library off, load failed:` names the reason |
+| E112-05 | `DFlash query pass by draft count:` with one entry per draft count | no line: `VLLM_MEOW_DFLASH_QLEN` did not reach the engine, or the schedule has one count only |
+| E112-06 | `plan-without-wait (window ...)` per attention group, later a counter line | a logged error about a page count and the stock path after it |
+| E112-07, 08 | per rank `E112 block end: exchange fused for up to 32 rows`, with `8 bits` when `VLLM_MEOW_GLIMMER_PACK=1` | `E112 block end: the exchange check failed` |
+| E112-08 | `E112 short head on:`; `E112 weights side by side:` | `E112 short head off:` names the reason (one card, another logits processor) |
+| E112-07 (directions) | `E112 direction removal on: <file>, 52 attention and 52 MLP outputs` | no line with the variable set: it did not reach the workers |
+| E112-26 | `hostmemo: the server's chat template runs outside the sandbox` | `hostmemo: the chat template stays in the sandbox:` names the reason |
+| LMCache window checkpoints | `LMCACHE_MEOW_CKPT_K=16 roles=[...]` with `window` roles | roles all `attention`: every chunk of every layer is stored |
 
 The `about 488,000 tokens` cell for E005 is E005 alone, without LMCache, on 2026-11-03.
 On 2026-11-28 the start log read 393,229 unpatched (no LMCache), 486,666 with patch set
@@ -200,6 +236,16 @@ Tools and rules: [measurement](../measurement/SKILL.md).
    retrieve digest equals its store digest (ours: 932 of 932). L2 should hold fewer GDN
    than attention objects (ours 44 vs 146 at K=4).
 
+Muse Glimmer 1.5 (2026-12-19, production sampling, 3.2K tokens of context): step 15.4 / 18.4 / 18.5 ms at
+1 / 4 / 8 requests. FP8 KV and the 8-bit exchange against BF16 for both: KL 0.0007 mean, 0.011 at p99
+over 48,506 tokens, the same first choice for 99.38%. Two checks beside the ones above:
+
+- Pairs of requests with the same long beginning, sent so that they meet in one step, each asking for a
+  number that stands in the part computed last. Every answer must be right (ours with patch 14: 16 of
+  16; without it 5 of 10 pairs were wrong).
+- The same conversation from the cache and under a fresh `cache_salt`: the two must agree as well as
+  two fresh runs do.
+
 A patch that shows its log line but fails its numeric check stays off.
 
 ## 6. Rollback
@@ -225,6 +271,8 @@ rm -f "$ROOT/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py" \
 scripts/apply.sh "$V" "$ROOT" --check   # must now report CLEAN
 ```
 
+- Muse Glimmer 1.5 and the 35B run from a source checkout: keep the checkout you run as a folder of its
+  own, patch a copy, and go back by starting the old folder with its old settings.
 - Or reinstall at the same version: vLLM from its PyPI wheel; LMCache 0.5.6 under torch
   2.14 by rebuilding from the PyPI sdist against your torch (section 1), because its wheel
   falls back to plain torch copies there. Then confirm the LMCache build line in section 4.

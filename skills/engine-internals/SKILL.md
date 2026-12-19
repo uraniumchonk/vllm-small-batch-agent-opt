@@ -1,13 +1,13 @@
 ---
 name: engine-internals
-description: Load before you change, port or profile a patch in this repo. Index of the serving stack from the HTTP request down to kernels and the GPU link (vLLM 0.33 with LMCache 0.5.6, hybrid GDN model, DFlash2 drafter, RTX 3090 sm86, tensor parallel 2), with what we measured at each layer and which reference to read.
+description: Load before you change, port or profile a patch in this repo. Index of the serving stack from the HTTP request down to kernels and the GPU link (vLLM 0.33 and PR #71659 with LMCache 0.5.6; a hybrid GDN model, a MoE and a dense sliding-window model; DFlash drafters, RTX 3090 sm86, tensor parallel 2), with what we measured at each layer and which reference to read.
 ---
 
 # Engine internals, top to bottom
 
-Every number in these files was measured on the rig in
+Every number in layers 1 to 7 was measured with Qwen3.8-27B on the rig in
 [qwen3.8-27b/README.md](../../qwen3.8-27b/README.md) unless it is labelled "estimate, not
-measured". Experiment ids (E###) point to rows in
+measured"; layers 8 and 9 say what differs for the two later models. Experiment ids (E###) point to rows in
 [qwen3.8-27b/results/README.md](../../qwen3.8-27b/results/README.md). Read the layer you
 are about to touch, then the layers directly above and below it.
 
@@ -105,6 +105,27 @@ are about to touch, then the layers directly above and below it.
    (`LMCACHE_MEOW_CKPT_K=4`) stores only every 4th boundary and the prompt's last full block, so a
    computed prompt holds about twice its prompt's KV blocks; E106h takes side blocks only where
    the connector stores and returns them when stored (a 92-block prompt: 210 → 118 blocks).
+
+9. **Muse Glimmer 1.5 30B (dense, sliding windows, DFlash-2)** -> the
+   [model README](../../muse-glimmer-1.5-30b/README.md) and [its cards](../../muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md). What differs from the
+   layers above (2026-12-19):
+   - **KV.** 13 of 52 layers are global, 39 and the drafter see 2,048 tokens. There is no recurrent
+     state, so a hit may end at any token, but only where the window before it is still cached. The
+     global layers hold FP8 keys and values and the window layers BF16; they share one block pool, so a
+     block is 512 tokens for the first and 256 for the second, paged at 64 for FlashInfer (card F,
+     [LMCache](../../muse-glimmer-1.5-30b/lmcache/v0.5.6/README.md)).
+   - **Steps.** Cost follows the rows a step computes: 14.2 ms for 8, up to 15.7 for 16, up to 18.7
+     for 32, 32.1 for 64; 592 ms for a prompt part of 2,048. Draft counts fill 16 or 32 rows (card D),
+     prompt parts are cut at multiples of 64 (card B).
+   - **Two cards.** A block ends with a partial sum on each card. Up to 32 rows one kernel exchanges it
+     in 8 bits (32 rows 15.1 µs, 21.6 in BF16) and does the norms and the residual behind it. Prompt
+     steps run in two halves, and the exchange of one half goes over the copy engines beside the
+     matrix products of the other (card B).
+   - **Scheduler.** With several callers it decides what a short turn waits for: a step is chosen while another runs, so a newcomer waits for the
+     rest of one and all of the next unless the choice is made late (card G).
+   - **Host.** At 146K tokens of context about half of the time before a small turn's step was work over
+     the whole conversation (template, token ids, block hashes); what did not change since the last turn
+     is reused now (card H).
 
 ## Related
 

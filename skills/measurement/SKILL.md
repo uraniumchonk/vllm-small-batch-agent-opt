@@ -6,8 +6,9 @@ description: Load before you time a decode step, compare two builds or switches,
 # Measurement
 
 These rules produced every number in
-[qwen3.8-27b/results](../../qwen3.8-27b/results/README.md) and
-[qwen4-35b-a3b/results](../../qwen4-35b-a3b/results/README.md). They were written for one
+[qwen3.8-27b/results](../../qwen3.8-27b/results/README.md),
+[qwen4-35b-a3b/results](../../qwen4-35b-a3b/results/README.md) and
+[muse-glimmer-1.5-30b/results](../../muse-glimmer-1.5-30b/results/README.md). They were written for one
 model with a speculative drafter on a two-GPU rig; the definitions transfer, our numbers
 do not. Write each result as a measured sentence: what, setup, n, date, range.
 
@@ -84,6 +85,23 @@ do not. Write each result as a measured sentence: what, setup, n, date, range.
    build), and compare a patch with it, not with the dense-model levels above; a switch that
    makes repeats identical (E069 `VLLM_MEOW_MOE_DET_ALIGN=1`) separates the MoE order from
    the rest.
+
+## What an agent waits for (2026-12-19, Muse Glimmer 1.5)
+
+Step time and tok/s do not show what a user of an agent feels. Four measurements do; report median, p90
+and maximum with n, never the mean alone.
+
+- **A small turn on a long conversation.** Send the whole conversation back with the last answer and 45,
+  135 or 415 new tokens, at 16K, 64K and 160K of context; read the time to the first text and the
+  cached-token count. Eight turns per cell.
+- **A short turn beside a heavy request.** One small turn every 0.4 s while a 48K-token prompt, six large
+  pictures or a video is read. Write down the heavy request's own first token as well: it pays for the
+  others.
+- **A replay of recorded calls** with their pauses, eight conversations at once, split by new tokens (below
+  1K, 1K to 5K, above 5K). Two runs of one setting gave 0.85 and 0.75 s
+  as the median of the small class: repeat before you call a winner.
+- **An idle conversation** that comes back after many turns of others: how many of its tokens are still
+  cached.
 
 ## A/B procedure
 

@@ -5,8 +5,9 @@ description: Load when you want the approach of this repo on your own GPUs, mode
 
 # Port to your hardware
 
-The patches in [qwen3.8-27b](../../qwen3.8-27b/README.md) were made for one model on one
-rig, and we test nothing else. What transfers is the method and the conditions each
+The patches of each model folder ([muse-glimmer-1.5-30b](../../muse-glimmer-1.5-30b/README.md),
+[qwen4-35b-a3b](../../qwen4-35b-a3b/README.md), [qwen3.8-27b](../../qwen3.8-27b/README.md)) were made for
+that model on one rig, and we test nothing else. The inventory's right column is the 27B rig. What transfers is the method and the conditions each
 patch depends on. Take the inventory, decide per patch with the table, re-derive the
 constants ([references/derive-constants.md](references/derive-constants.md)), then
 measure your own baseline before you apply anything. Our numbers are a reference for
@@ -111,6 +112,24 @@ engine-exit fixes: keep E106g whenever you keep E083's `inblock`; E106f is a fal
 `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` and the memory utilization for your cards first. E106h
 (2026-12-13) follows the connector's checkpoint rule: set `VLLM_MEOW_KV_B4_K` to your
 `LMCACHE_MEOW_CKPT_K`, or leave both its switches unset.
+
+Muse Glimmer 1.5 patches (2026-12-20, [cards](../../muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md)). The first six rows change the engine
+rather than the model; they are the ones to look at first for another model that serves agents.
+
+| Patch | Condition on your setup | Verdict |
+|---|---|---|
+| E112-14 guard for hits in the same step | prefix caching with microbatches (`--enable-dbo`) | transfers as is; check your own build with pairs of requests sent together |
+| E112-19, 21, 23, 27 long prompts beside short turns | several callers, and prompts that take seconds to read | transfers; re-derive the chunk: the step it makes is the longest wait of the others (2,048 tokens took 592 ms for us), and a smaller one slows the long prompt |
+| E112-20, 29 draft count by batch and fit | a drafter whose graphs exist for several draft counts | transfers; re-derive the counts: measure a step at 8, 16, 24, 32, 48 and 64 rows and fill the last cheap size |
+| E112-15 hits to the last equal token | vLLM's new KV cache group API (PR #71659) | transfers as is; not checked with recurrent state groups |
+| E112-06 plans without waiting | FlashInfer, speculative decoding | transfers; successor of E052 for several groups and a window |
+| E112-17, 26 host work of a long conversation | long conversations with small turns (3 ms less at 16K tokens, 19 ms at 160K) | 26 transfers with a template you trust; 17 needs the message markers of your template |
+| E112-13, 18 and `VLLM_MEOW_SWA_TURN` | sliding-window layers | transfers; does not apply without them |
+| E112-04 split steps over the copy engines | `--enable-dbo`, two GPUs with peer access over PCIe | transfers for TP2; with NVLink measure first |
+| E112-04 launch library | NVFP4 or INT4 weights on Marlin | re-derive: run `ext/marlin/sweep_small.py` on your GPU |
+| E112-07, 08 fused block ends, 8-bit exchange, short head, drafter attention | this model's block shape, TP2; kernels compiled for sm_86 | port: the exchange and the short head keep their idea on other models, the kernels do not |
+| E112-12 KV outside expandable segments | LMCache over CUDA IPC with `expandable_segments:True` | transfers as is |
+| E112-24 video tokens | a video processor that spends the same tokens on every frame | re-derive the budget from your encoder's time per token |
 
 ## 3. Where to start, top down
 

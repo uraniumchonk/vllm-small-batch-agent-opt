@@ -202,7 +202,8 @@ Inside the same running answers, tokens per second together: two requests of cod
 and 854 with 15; three of English prose 399 with 7 and 441 with 4; eight of Chinese prose 666 with 3
 and 694 with 1.
 
-**22**: `VLLM_MEOW_DECODE_GRAPHS` lists which request counts get a CUDA graph per query length. Our
+**22**: `VLLM_MEOW_DECODE_GRAPHS` lists, per query length (drafts + 1), the request counts that get a
+CUDA graph; a count that is not listed pads up to the next larger graph. Our
 schedule at the time needed 11 graphs in place of 24: 0.5 GiB less per card. The same patch ends the
 worker 15 s after one half of a split step has failed; before, the other half waited for ever and the
 server stayed up without answering.
@@ -265,7 +266,7 @@ First token of a short turn while a 48K prompt is read, ms:
 
 ### H. Host work of a long conversation's next turn (17, 26)
 
-At 160K tokens most of a small turn's time was spent on work over the whole conversation.
+At 146K tokens about half of the time before a small turn's step was work over the whole conversation.
 `VLLM_MEOW_TURN` part `tokmemo` (E083) keeps the token ids of unchanged parts; **17** lets it do so for
 Glimmer's message markers. Part `hostmemo` (**26**) takes the block hashes of the longest beginning
 shared with an earlier prompt from it, hands the ids on as one packed array, and compiles the server's
