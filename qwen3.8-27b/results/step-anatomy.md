@@ -25,13 +25,20 @@ drafter lm_head; median of 126 cycles on GPU0.
 
 | Phase | ms | Content |
 |---|---|---|
-| Prep | 1.82 | kernels 0.20; GPU without work 1.61 (largest gap 1.00 ms, after `_prepare_rope_positions_kernel` and before the first RMSNorm of the target graph; the rest are 50–123 µs gaps between small host-to-device copies) |
-| Target, 64 layers | 14.22 | Marlin 9.92, GDN recurrence 1.29, all-reduce 1.21, RMSNorm 0.48, attention 0.38, other 0.30, conv1d 0.19, `in_proj_ba` 0.15, activation 0.15; gaps between kernels 0.04 in total |
+| Prep | 1.82 | kernels 0.20; GPU without work 1.61 |
+| Target, 64 layers | 14.22 | Marlin 9.92, GDN recurrence 1.29, all-reduce 1.21, RMSNorm 0.48, attention 0.38, other 0.30, conv1d 0.19, in_proj_ba 0.15, activation 0.15; gaps between kernels 0.04 in total |
 | Target lm_head | 1.48 | bf16, 1,271,398,400 B per GPU, 860 GB/s |
 | Verify | 0.21 | logits all-gather 0.12 |
 | Drafter, 5 layers | 1.37 | Marlin 0.77, bf16 GEMM 0.24, all-reduce 0.11 |
 | Drafter lm_head | 1.47 | the drafter reads the target's full lm_head again |
-| Cycle | 20.61 | |
+| Cycle | 20.61 |  |
+
+<details>
+<summary><strong>Conditions of the table</strong></summary>
+
+- **Prep**, content: kernels 0.20; GPU without work 1.61 (largest gap 1.00 ms, after `_prepare_rope_positions_kernel` and before the first RMSNorm of the target graph; the rest are 50–123 µs gaps between small host-to-device copies)
+
+</details>
 
 - Correction 2026-11-28: the phase total 14.22 ms and the parts Marlin 9.92, GDN recurrence
   1.29, all-reduce 1.21, RMSNorm 0.48, attention 0.38 and gaps 0.04 ms are the 2026-11-04
@@ -63,7 +70,7 @@ is a 6-core / 12-thread desktop part. The rig since 2026-11-17 is a Ryzen 9 5900
 
 | Segment | 1 request, µs | 4 requests, µs |
 |---|---|---|
-| Wait inside FlashInfer `seq_lens.cpu()` (target metadata build) | 16,381.4 | 27,105.0 |
+| Wait inside FlashInfer seq_lens.cpu() | 16,381.4 | 27,105.0 |
 | FlashInfer metadata after the wait | 445.3 | 585.7 |
 | Embedding inputs | 247.7 | 303.9 |
 | Model inputs | 59.6 | 68.1 |
@@ -71,6 +78,13 @@ is a 6-core / 12-thread desktop part. The rig since 2026-11-17 is a Ryzen 9 5900
 | After the wait to end of graph launch, total | 816.3 | 1,036.4 |
 | GPU clock: post-drafter event to pre-replay event | 875.5 | 1,100.8 |
 | Engine step on the CPU clock | 19,410.2 | 30,494.1 |
+
+<details>
+<summary><strong>Conditions of the table</strong></summary>
+
+- **Wait inside FlashInfer `seq_lens.cpu()`**: Wait inside FlashInfer `seq_lens.cpu()` (target metadata build)
+
+</details>
 
 - The worker enters the next `execute_model` while the GPU still runs the previous target
   and drafter. Work before the `seq_lens.cpu()` wait overlaps GPU execution; the 816 µs
@@ -94,21 +108,31 @@ P2P OK.
 All-reduce kernels of the two GPUs are paired by order; the table takes the shorter of
 the two durations (the later-arriving GPU's), which removes waiting for the other GPU.
 
-| | custom all-reduce (`cross_device_reduce_1stage`) | FlashInfer PCIe IPC (`ipc_tp2_remote_push_kernel`) |
+|  | custom all-reduce | FlashInfer PCIe IPC |
 |---|---|---|
-| 1 request, 80 KB per call | 8.19 µs (p10 8.06, p90 8.35) | 3.30 µs (p10 3.04, p90 4.86) |
+| 1 request, 80 KB per call | 8.19 µs | 3.30 µs |
 | 4 requests, 320 KB per call | 19.36 µs | 13.28 µs |
 | Two-point fit | 22.0 GB/s, intercept 4.5 µs | 24.6 GB/s, intercept about 0 |
 | Start skew / end difference, 1 request, medians | 0.92 / 0.10 µs | 2.82 / 2.63 µs |
 | All-reduce per step on GPU0, 1 / 4 requests | 1.34 / 3.32 ms | 1.05 / 2.62 ms |
 | GPU cycle median, 1 request | 20.61 ms | 20.18 ms |
 
+<details>
+<summary><strong>Conditions of the table</strong></summary>
+
+- **Column**: custom all-reduce (`cross_device_reduce_1stage`)
+- **Column**: FlashInfer PCIe IPC (`ipc_tp2_remote_push_kernel`)
+- **1 request, 80 KB per call**, custom all-reduce: 8.19 µs (p10 8.06, p90 8.35)
+- **1 request, 80 KB per call**, flashinfer pcie ipc: 3.30 µs (p10 3.04, p90 4.86)
+
+</details>
+
 Without nsys the PCIe IPC step is 19.32–19.52 ms against 19.75–19.93 ms (E017).
 
 Marlin W4A16 per matrix and GPU (weight bytes from the safetensors headers, including
 scales and zero points, group size 32):
 
-| Matrix | MB | 1 request (M=8), µs | GB/s | 4 requests (M=32), µs | GB/s | TFLOPS |
+| Matrix | MB | 1 request, µs | GB/s | 4 requests, µs | GB/s | TFLOPS |
 |---|---|---|---|---|---|---|
 | GDN qkvz | 24.2 | 34.6 | 700 | 56.3 | 430 | 47.7 |
 | GDN out | 9.09 | 18.1 | 503 | 26.7 | 341 | 37.7 |
@@ -116,6 +140,14 @@ scales and zero points, group size 32):
 | MLP down | 25.8 | 35.5 | 727 | 62.4 | 414 | 45.7 |
 | Attention qkv + gate | 21.2 | 30.9 | 686 | 51.6 | 411 | 45.5 |
 | Attention o | 9.09 | 16.2 | 562 | 27.2 | 334 | 37.0 |
+
+<details>
+<summary><strong>Conditions of the table</strong></summary>
+
+- **Column**: 1 request (M=8), µs
+- **Column**: 4 requests (M=32), µs
+
+</details>
 
 - At 4 requests each Marlin call takes 47–76% longer than at 1 request with the same
   weights (ratios of the µs columns above).
@@ -142,8 +174,8 @@ figure as the wall clock in the previous sentence.
 
 | Class | v1 short | v2 short | v1 long | v2 long | v2 short / its wall |
 |---|---|---|---|---|---|
-| wall | 19,212.6 | 15,858.5 | 22,093.5 | 18,036.4 | |
-| marlin (int4 GEMM) | 10,302.4 | 10,322.4 | 10,285.2 | 10,352.0 | 65.1% |
+| wall | 19,212.6 | 15,858.5 | 22,093.5 | 18,036.4 |  |
+| marlin | 10,302.4 | 10,322.4 | 10,285.2 | 10,352.0 | 65.1% |
 | lm_head bf16 | 2,890.2 | 1,446.2 | 2,882.4 | 1,433.7 | 9.1% |
 | all-reduce | 1,043.2 | 838.3 | 884.9 | 873.8 | 5.3% |
 | GDN recurrence | 1,172.2 | 720.7 | 1,163.4 | 728.1 | 4.5% |
@@ -152,7 +184,7 @@ figure as the wall clock in the previous sentence.
 | idle | 1,460.1 | 284.2 | 2,014.6 | 277.0 | 1.8% |
 | bf16 GEMM | 279.0 | 281.6 | 286.6 | 293.0 | 1.8% |
 | activation | 145.0 | 243.2 | 146.2 | 244.1 | 1.5% |
-| `in_proj_ba` | 137.3 | 214.0 | 136.8 | 211.8 | 1.3% |
+| in_proj_ba | 137.3 | 214.0 | 136.8 | 211.8 | 1.3% |
 | conv1d | 171.1 | 176.6 | 169.6 | 176.3 | 1.1% |
 | other | 351.4 | 149.4 | 349.2 | 150.0 | 0.9% |
 | KV write | 129.7 | 134.4 | 129.5 | 134.4 | 0.8% |
@@ -161,6 +193,13 @@ figure as the wall clock in the previous sentence.
 | drafter attention | 68.0 | 32.6 | 657.6 | 94.2 | 0.2% |
 | sampling | 29.8 | 30.3 | 30.4 | 31.2 | 0.2% |
 | rotary | 5.4 | 5.6 | 5.4 | 5.5 | 0.0% |
+
+<details>
+<summary><strong>Conditions of the table</strong></summary>
+
+- **marlin**: marlin (int4 GEMM)
+
+</details>
 
 The last column is each v2-short class divided by the v2-short wall 15,858.5 µs, rounded
 to 0.1 percentage point. The class listing for that step prints the same shares, and prints
@@ -230,7 +269,7 @@ nsys kernel time per step on GPU0 (kernel durations are reliable under tracing):
 |---|---|---|---|
 | Marlin W4A16 | 9.82 | 0.59 | 9.73 |
 | custom all-reduce | 2.20 | 0.73 | 0.96 |
-| `in_proj_a/b` bf16 GEMM | 1.67 | — | 0.27 |
+| in_proj_a/b bf16 GEMM | 1.67 | — | 0.27 |
 | lm_head bf16 GEMM | 1.53 | 1.41 | 1.43 |
 | GDN recurrence | 0.73 | — | 0.25 |
 | elementwise | 0.57 | — | 0.08 |

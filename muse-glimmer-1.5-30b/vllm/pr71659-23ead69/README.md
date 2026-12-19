@@ -30,49 +30,75 @@ CUDA_HOME=<CUDA toolkit root> TORCH=<site-packages/torch> ./build.sh
 
 | Folder | What it holds |
 |---|---|
-| [`ext/marlin/`](ext/marlin/) | generator, build script, plans, the check against vLLM's op, the sweep |
-| [`templates/`](templates/) | the chat template we serve with: Meta's, with a way to turn thinking off (card A) |
-| [`directions/`](directions/) | converter for the direction file of the uncensored switch (card J) |
-| [`test-only/`](test-only/) | unit tests for a source checkout; `apply.sh` leaves them out |
+| [ext/marlin/](ext/marlin/) | generator, build script, plans, the check against vLLM's op, the sweep |
+| [templates/](templates/) | the chat template we serve with: Meta's, with a way to turn thinking off, card A |
+| [directions/](directions/) | converter for the direction file of the uncensored switch, card J |
+| [test-only/](test-only/) | unit tests for a source checkout; apply.sh leaves them out |
 
 ## Patches and switches
 
-Every switch is an environment variable of the vLLM server and off when unset, unless the table says
+Every switch is an environment variable of the vLLM server and off when unset, unless the list says
 otherwise. "Since" is the first of our five versions of 2026-12-19 that ran the patch: v1 13:33, v1.1 14:36,
 v2 17:07, v3 18:51, v4 20:11. The letters name the cards below. Written by: Claude, except patches 16
 and 17 (Codex) and the model file in 01 (vLLM PR #75696 by ruanslv; our changes to it by Claude).
 
-| Patch | Switch | In production | Since | Card |
-|---|---|---|---|---|
-| [`E112-01-glimmer15-model-pr75696`](E112-01-glimmer15-model-pr75696.patch) | none | yes | v1 | A |
-| [`E112-02-muse-parser-open-answer`](E112-02-muse-parser-open-answer.patch) | none | yes | v1 | A |
-| [`E112-03-parser-drop-info-once`](E112-03-parser-drop-info-once.patch) | none | yes | v1 | A |
-| [`E112-04-split-step-exchange`](E112-04-split-step-exchange.patch) | `VLLM_MEOW_CE_AR=1`, `VLLM_MEOW_DBO_IPC=1`, `VLLM_MEOW_DBO_COMM_SMS=<SMs>` (4), `VLLM_MEOW_MARLIN_G15=<library>`, `VLLM_MEOW_MARLIN_PLANS=<json>` | yes; 0 SMs held back | v1 | B |
-| [`E112-05-dflash-query-length`](E112-05-dflash-query-length.patch) | `VLLM_MEOW_DFLASH_QLEN=1`, `VLLM_MEOW_DFLASH_QMIN=<positions>` | yes; no minimum | v1 | C |
-| [`E112-06-plan-no-wait`](E112-06-plan-no-wait.patch) | `VLLM_MEOW_PLAN_NO_WAIT=1` | yes | v1 | C |
-| [`E112-07-block-end-fuse`](E112-07-block-end-fuse.patch) | `VLLM_MEOW_GLIMMER_FUSE=1` (`VLLM_MEOW_GLIMMER_FUSE_AR=0` leaves the exchange out of it), `VLLM_MEOW_ABL_VEC=<file>` | yes | v1 | B, J |
-| [`E112-08-decode-round2`](E112-08-decode-round2.patch) | `VLLM_MEOW_GLIMMER_MERGE` (on by default), `VLLM_MEOW_GLIMMER_PACK=1`, `VLLM_MEOW_SHORT_HEAD=1`, `VLLM_MEOW_DRAFT_ATTN=1`, `VLLM_MEOW_DRAFT_VOCAB=<json>`, `VLLM_MEOW_COMPACT=1`, `VLLM_MEOW_PROMPT_LOGPROB_CHUNK=<rows>` (1024), `VLLM_MEOW_KV_MARGIN_MB=<MiB>`, `VLLM_MEOW_SWA_TURN=<tokens>` | yes; `VLLM_MEOW_DRAFT_VOCAB` in v1 to v3 only | v1 | B, C, E, F |
-| [`E112-09-image-settings-schema-gate`](E112-09-image-settings-schema-gate.patch) | none | yes | v1 | A |
-| [`E112-10-video-frame-times`](E112-10-video-frame-times.patch) | none | yes | v1 | I |
-| [`E112-11-video-frame-cap`](E112-11-video-frame-cap.patch) | none | yes | v1 | I |
-| [`E112-12-kv-outside-expandable`](E112-12-kv-outside-expandable.patch) | none | yes | v1 | E |
-| [`E112-13-evict-old-windows`](E112-13-evict-old-windows.patch) | with `VLLM_MEOW_SWA_TURN` | yes | v1 | F |
-| [`E112-14-ubatch-hit-guard`](E112-14-ubatch-hit-guard.patch) | `VLLM_MEOW_UBATCH_GUARD` (on by default) | yes | v1.1 | F |
-| [`E112-15-partial-hits`](E112-15-partial-hits.patch) | `VLLM_MEOW_SWA_PARTIAL=1` | yes | v2 | F |
-| [`E112-16-stream-tool-calls`](E112-16-stream-tool-calls.patch) | none | yes | v2 | A |
-| [`E112-17-tokmemo-added-tokens`](E112-17-tokmemo-added-tokens.patch) | part `tokmemo` of `VLLM_MEOW_TURN` | yes | v2 | H |
-| [`E112-18-turn-window-after-hit`](E112-18-turn-window-after-hit.patch) | with `VLLM_MEOW_SWA_TURN` | yes | v2 | F |
-| [`E112-19-mix-chunk`](E112-19-mix-chunk.patch) | `VLLM_MEOW_MIX_CHUNK=<tokens>`, `VLLM_MEOW_MIX_ROUNDS=<steps>` | yes | v2 | G |
-| [`E112-20-draft-short`](E112-20-draft-short.patch) | `VLLM_MEOW_DRAFT_SHORT=<json>`, `VLLM_MEOW_DRAFT_FIT_MIN=<fit>` (0.85) | yes | v2 | D |
-| [`E112-21-mix-share-by-wait`](E112-21-mix-share-by-wait.patch) | with `VLLM_MEOW_MIX_CHUNK` | yes | v2 | G |
-| [`E112-22-decode-graphs-ubatch-exit`](E112-22-decode-graphs-ubatch-exit.patch) | `VLLM_MEOW_DECODE_GRAPHS=<json>` | yes | v2 | D |
-| [`E112-23-mix-pictures`](E112-23-mix-pictures.patch) | with `VLLM_MEOW_MIX_CHUNK` | yes | v2 | G |
-| [`E112-24-video-tokens`](E112-24-video-tokens.patch) | `VLLM_MEOW_VIDEO_TOKENS=<tokens>`, `VLLM_MEOW_VIDEO_FIT=1` | yes | v3 | I |
-| [`E112-25-whole-launches`](E112-25-whole-launches.patch) | `VLLM_MEOW_DBO_ALIGN=<rows>` | yes | v3 | B |
-| [`E112-26-hostmemo`](E112-26-hostmemo.patch) | part `hostmemo` of `VLLM_MEOW_TURN` | yes | v3 | H |
-| [`E112-27-mix-alone-late`](E112-27-mix-alone-late.patch) | `VLLM_MEOW_MIX_ALONE=1`, `VLLM_MEOW_LATE_MS=<ms>` | yes | v4 | G |
-| [`E112-28-step-clock-media`](E112-28-step-clock-media.patch) | with `VLLM_MEOW_LATE_MS` | yes | v4 | G |
-| [`E112-29-draft-fit-per-batch`](E112-29-draft-fit-per-batch.patch) | the second value in `VLLM_MEOW_DRAFT_SHORT` | yes | v4 | D |
+| Patch | Since | Card |
+|---|---|---|
+| [E112-01-glimmer15-model-pr75696](E112-01-glimmer15-model-pr75696.patch) | v1 | A |
+| [E112-02-muse-parser-open-answer](E112-02-muse-parser-open-answer.patch) | v1 | A |
+| [E112-03-parser-drop-info-once](E112-03-parser-drop-info-once.patch) | v1 | A |
+| [E112-04-split-step-exchange](E112-04-split-step-exchange.patch) | v1 | B |
+| [E112-05-dflash-query-length](E112-05-dflash-query-length.patch) | v1 | C |
+| [E112-06-plan-no-wait](E112-06-plan-no-wait.patch) | v1 | C |
+| [E112-07-block-end-fuse](E112-07-block-end-fuse.patch) | v1 | B, J |
+| [E112-08-decode-round2](E112-08-decode-round2.patch) | v1 | B, C, E, F |
+| [E112-09-image-settings-schema-gate](E112-09-image-settings-schema-gate.patch) | v1 | A |
+| [E112-10-video-frame-times](E112-10-video-frame-times.patch) | v1 | I |
+| [E112-11-video-frame-cap](E112-11-video-frame-cap.patch) | v1 | I |
+| [E112-12-kv-outside-expandable](E112-12-kv-outside-expandable.patch) | v1 | E |
+| [E112-13-evict-old-windows](E112-13-evict-old-windows.patch) | v1 | F |
+| [E112-14-ubatch-hit-guard](E112-14-ubatch-hit-guard.patch) | v1.1 | F |
+| [E112-15-partial-hits](E112-15-partial-hits.patch) | v2 | F |
+| [E112-16-stream-tool-calls](E112-16-stream-tool-calls.patch) | v2 | A |
+| [E112-17-tokmemo-added-tokens](E112-17-tokmemo-added-tokens.patch) | v2 | H |
+| [E112-18-turn-window-after-hit](E112-18-turn-window-after-hit.patch) | v2 | F |
+| [E112-19-mix-chunk](E112-19-mix-chunk.patch) | v2 | G |
+| [E112-20-draft-short](E112-20-draft-short.patch) | v2 | D |
+| [E112-21-mix-share-by-wait](E112-21-mix-share-by-wait.patch) | v2 | G |
+| [E112-22-decode-graphs-ubatch-exit](E112-22-decode-graphs-ubatch-exit.patch) | v2 | D |
+| [E112-23-mix-pictures](E112-23-mix-pictures.patch) | v2 | G |
+| [E112-24-video-tokens](E112-24-video-tokens.patch) | v3 | I |
+| [E112-25-whole-launches](E112-25-whole-launches.patch) | v3 | B |
+| [E112-26-hostmemo](E112-26-hostmemo.patch) | v3 | H |
+| [E112-27-mix-alone-late](E112-27-mix-alone-late.patch) | v4 | G |
+| [E112-28-step-clock-media](E112-28-step-clock-media.patch) | v4 | G |
+| [E112-29-draft-fit-per-batch](E112-29-draft-fit-per-batch.patch) | v4 | D |
+
+All 29 are in production. The patches with a switch, and what we set:
+
+- **04 split-step-exchange**: `VLLM_MEOW_CE_AR=1`, `VLLM_MEOW_DBO_IPC=1`, `VLLM_MEOW_DBO_COMM_SMS=<SMs>` (4), `VLLM_MEOW_MARLIN_G15=<library>`, `VLLM_MEOW_MARLIN_PLANS=<json>`; 0 SMs held back
+- **05 dflash-query-length**: `VLLM_MEOW_DFLASH_QLEN=1`, `VLLM_MEOW_DFLASH_QMIN=<positions>`; no minimum
+- **06 plan-no-wait**: `VLLM_MEOW_PLAN_NO_WAIT=1`
+- **07 block-end-fuse**: `VLLM_MEOW_GLIMMER_FUSE=1` (`VLLM_MEOW_GLIMMER_FUSE_AR=0` leaves the exchange out of it), `VLLM_MEOW_ABL_VEC=<file>`
+- **08 decode-round2**: `VLLM_MEOW_GLIMMER_MERGE` (on by default), `VLLM_MEOW_GLIMMER_PACK=1`, `VLLM_MEOW_SHORT_HEAD=1`, `VLLM_MEOW_DRAFT_ATTN=1`, `VLLM_MEOW_DRAFT_VOCAB=<json>`, `VLLM_MEOW_COMPACT=1`, `VLLM_MEOW_PROMPT_LOGPROB_CHUNK=<rows>` (1024), `VLLM_MEOW_KV_MARGIN_MB=<MiB>`, `VLLM_MEOW_SWA_TURN=<tokens>`; `VLLM_MEOW_DRAFT_VOCAB` in v1 to v3 only
+- **13 evict-old-windows**: with `VLLM_MEOW_SWA_TURN`
+- **14 ubatch-hit-guard**: `VLLM_MEOW_UBATCH_GUARD` (on by default)
+- **15 partial-hits**: `VLLM_MEOW_SWA_PARTIAL=1`
+- **17 tokmemo-added-tokens**: part `tokmemo` of `VLLM_MEOW_TURN`
+- **18 turn-window-after-hit**: with `VLLM_MEOW_SWA_TURN`
+- **19 mix-chunk**: `VLLM_MEOW_MIX_CHUNK=<tokens>`, `VLLM_MEOW_MIX_ROUNDS=<steps>`
+- **20 draft-short**: `VLLM_MEOW_DRAFT_SHORT=<json>`, `VLLM_MEOW_DRAFT_FIT_MIN=<fit>` (0.85)
+- **21 mix-share-by-wait**: with `VLLM_MEOW_MIX_CHUNK`
+- **22 decode-graphs-ubatch-exit**: `VLLM_MEOW_DECODE_GRAPHS=<json>`
+- **23 mix-pictures**: with `VLLM_MEOW_MIX_CHUNK`
+- **24 video-tokens**: `VLLM_MEOW_VIDEO_TOKENS=<tokens>`, `VLLM_MEOW_VIDEO_FIT=1`
+- **25 whole-launches**: `VLLM_MEOW_DBO_ALIGN=<rows>`
+- **26 hostmemo**: part `hostmemo` of `VLLM_MEOW_TURN`
+- **27 mix-alone-late**: `VLLM_MEOW_MIX_ALONE=1`, `VLLM_MEOW_LATE_MS=<ms>`
+- **28 step-clock-media**: with `VLLM_MEOW_LATE_MS`
+- **29 draft-fit-per-batch**: the second value in `VLLM_MEOW_DRAFT_SHORT`
+
+The other patches have no switch and are on when applied.
 
 Switches of the 35B set that Glimmer uses too: `VLLM_MEOW_TP_SAMPLE_BCAST=1` (E058),
 `VLLM_MEOW_IPC_AG=1` (E105k), `VLLM_FAST_TEXT_EMBEDS=1` (E046), `VLLM_MEOW_TURN` (E083) and
@@ -167,9 +193,9 @@ the patches before it, so they show where the time went and do not add up to a f
 |---|---|---:|
 | Drafter runs drafts + 1 positions, not 16 | VLLM_MEOW_DFLASH_QLEN | 29.2 → 24.1 ms |
 | Attention plans without waiting for the GPU | VLLM_MEOW_PLAN_NO_WAIT | 24.1 → 21.4 ms |
-| Block ends in one kernel (card B) | VLLM_MEOW_GLIMMER_FUSE | 21.4 → 20.7 ms |
-| qkv and gate in one product (card B) | VLLM_MEOW_GLIMMER_MERGE | 20.7 → 20.1 ms |
-| 8-bit exchange (card B) | VLLM_MEOW_GLIMMER_PACK | 20.1 → 19.4 ms |
+| Block ends in one kernel, card B | VLLM_MEOW_GLIMMER_FUSE | 21.4 → 20.7 ms |
+| qkv and gate in one product, card B | VLLM_MEOW_GLIMMER_MERGE | 20.7 → 20.1 ms |
+| 8-bit exchange, card B | VLLM_MEOW_GLIMMER_PACK | 20.1 → 19.4 ms |
 | Sampling rows from each card's best 64 logits | VLLM_MEOW_SHORT_HEAD | 19.4 → 18.7 ms |
 | Own window attention for the drafter | VLLM_MEOW_DRAFT_ATTN | 18.7 → 18.5 ms |
 

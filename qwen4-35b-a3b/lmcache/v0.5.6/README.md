@@ -9,13 +9,26 @@ the five Qwen3.8-27B patches of this LMCache version, named by relative path
 In our production from 2026-12-05 07:47 to 2026-12-19 13:33 (replaced by [Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md)) with [vLLM PR #71659](../../vllm/pr71659-23ead69/README.md),
 as a separate LMCache server for this model. Rig, flags and results: [model README](../../README.md).
 
-| Patch | Switch | In production | Files (under `lmcache/`) |
-|---|---|---|---|
-| E014, E030, E033, E034, E062 | as on their cards | yes (`LMCACHE_MEOW_CKPT_K=4`, `L2_SYNC`, `LOCAL_SKIP`, `LOOKUP_WAIT_MS=5`, `RESERVE_FALLBACK`, `SYNC_EVICT`) | see the Qwen3.8-27B folder |
-| E041 | none (with E033's `LMCACHE_MEOW_LOOKUP_WAIT_MS`) | yes | `integration/vllm/vllm_multi_process_adapter.py` |
-| E078 | none (new-API groups only) | yes | `integration/vllm/kv_cache_group_edits.py`, `kv_cache_groups.py`, new `meow_vllm_groups.py`, `meow_checkpoint.py`, `lmcache_mp_connector.py` |
-| E084 | `LMCACHE_MEOW_EVICT_STORED=1` (vLLM process) | yes | `integration/vllm/lmcache_mp_connector.py`, `vllm_multi_process_adapter.py` |
-| E085 | `LMCACHE_MEOW_RETRIEVE_RELOCK=1` (server) | yes | `v1/distributed/storage_manager.py`, `v1/multiprocess/modules/lmcache_driven_transfer.py` |
+| Patch | Switch | In production |
+|---|---|---|
+| E014, E030, E033, E034, E062 | as on their cards | yes |
+| E041 | none | yes |
+| E078 | none | yes |
+| E084 | LMCACHE_MEOW_EVICT_STORED=1 | yes |
+| E085 | LMCACHE_MEOW_RETRIEVE_RELOCK=1 | yes |
+
+<details>
+<summary><strong>Files of each patch, with defaults and conditions</strong></summary>
+
+Files are under `lmcache/`.
+
+- **E014, E030, E033, E034, E062**: in production: yes (`LMCACHE_MEOW_CKPT_K=4`, `L2_SYNC`, `LOCAL_SKIP`, `LOOKUP_WAIT_MS=5`, `RESERVE_FALLBACK`, `SYNC_EVICT`); files: see the Qwen3.8-27B folder
+- **E041**: switch: none (with E033's `LMCACHE_MEOW_LOOKUP_WAIT_MS`); files: `integration/vllm/vllm_multi_process_adapter.py`
+- **E078**: switch: none (new-API groups only); files: `integration/vllm/kv_cache_group_edits.py`, `kv_cache_groups.py`, new `meow_vllm_groups.py`, `meow_checkpoint.py`, `lmcache_mp_connector.py`
+- **E084**: switch: `LMCACHE_MEOW_EVICT_STORED=1` (vLLM process); files: `integration/vllm/lmcache_mp_connector.py`, `vllm_multi_process_adapter.py`
+- **E085**: switch: `LMCACHE_MEOW_RETRIEVE_RELOCK=1` (server); files: `v1/distributed/storage_manager.py`, `v1/multiprocess/modules/lmcache_driven_transfer.py`
+
+</details>
 
 Server flags we run: `--chunk-size 1088 --separate-object-groups --l1-size-gb 24
 --l2-store-policy default --l2-adapter nixl_store_dynamic` (POSIX, direct I/O, 600 GB). The vLLM

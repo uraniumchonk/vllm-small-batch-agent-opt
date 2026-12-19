@@ -11,57 +11,116 @@ Scope: written for Qwen4-35B-A3B (W4A16 experts, FP8 PLE table) with its MTP hea
 We run this tree with the precompiled vLLM library of the merge base (E065a exists for that). In
 our production from 2026-12-05 07:47 to 2026-12-19 13:33 (replaced by [Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md)) together with [LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
 
-| Patch | Switch | In production | Files (under `vllm/`) |
-|---|---|---|---|
-| E065a | none (on when applied) | yes | `_custom_ops.py` |
-| E065b | `--speculative-config` method `dflash`; `QWEN4_DFLASH_TAP` (default `mix`) | no (MTP is used) | `model_executor/models/config.py`, `models/qwen4_exp/nvidia/model.py` |
-| E006a | `VLLM_E006_SMALL_M=1` | no | new `model_executor/layers/mamba/gdn/small_m_bf16_gemm.py`, `model_executor/layers/linear.py`, `model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py` |
-| E006b | `VLLM_MEOW_GDN_SPEC_VIEWS=1` (Triton route only) | no | `qwen_gdn_linear_attn.py`, `third_party/flash_linear_attention/ops/fused_sigmoid_gating.py` |
-| E006c | with E006a | no | `small_m_bf16_gemm.py`, `linear.py`, `qwen_gdn_linear_attn.py` |
-| E043 | `VLLM_E006_FAST=1` (with E006a) | no | `small_m_bf16_gemm.py` |
-| E044 | `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4` (DFlash2 only) | no | `v1/worker/gpu/spec_decode/dflash/utils.py` |
-| E045 | speculative-config `use_local_argmax_reduction: true` | yes | `models/qwen4_exp/nvidia/mtp.py` |
-| E046 | `VLLM_FAST_TEXT_EMBEDS=1` | yes | `v1/worker/gpu/mm/encoder_runner.py`, `v1/worker/gpu/model_states/default.py` |
-| E047 | `VLLM_GDN_SHORT_PREFILL_MAX=<tokens>` (we use 256) | yes | `qwen_gdn_linear_attn.py`, `fused_sigmoid_gating.py`, `model_executor/warmup/qwen_triton_warmup.py` |
-| E058 | `VLLM_MEOW_TP_SAMPLE_BCAST=1` | yes | new `v1/worker/gpu/meow_tp_bcast.py`, `v1/worker/gpu/model_runner.py` |
-| E066 | `VLLM_MEOW_PLE_ASYNC=1`, `VLLM_MEOW_PLE_THREADS=<n>` (we use 32), `VLLM_MEOW_PLE_STATS=<steps>` (log only) | yes | new `models/qwen4_exp/nvidia/ple_meow.py`, new `ple_meow_reader.c`, `ngram_embedding.py` |
-| E067 | `VLLM_MEOW_DENSE_GEMM=1` | yes | new `model_executor/layers/meow_dense_gemm.py`, new `meow_dense_gemm_plans.py`, `linear.py`, `vocab_parallel_embedding.py` |
-| E068 | `VLLM_MEOW_MOE_MARLIN_CFG=<json>` (C1), `VLLM_MEOW_MOE_SMALL_M=<M>` (C2), `VLLM_MEOW_MOE_FUSED_ROUTE=<M>` (C3) | no | new `model_executor/layers/fused_moe/meow_moe.py`, `fused_moe/experts/marlin_moe.py`, `fused_moe/router/fused_topk_router.py`, `linear.py`, `models/qwen4_exp/nvidia/model.py` |
-| E069 | `VLLM_MEOW_MOE_DET_ALIGN=1`; `VLLM_MEOW_DET_PROBE=<dir>` | no (test tools) | new `meow_det_probe.py`, `envs.py`, `marlin_moe.py`, `meow_moe.py`, `model.py` |
-| E070 | `VLLM_MEOW_MOE_FUSED=<max M>` (we use 32), `VLLM_MEOW_MOE_FUSED_CACHE=<dir>` | yes | new `fused_moe/meow_moefuse.cu`, new `meow_moefuse.py`, `fused_moe/runner/moe_runner.py`, `envs.py`, `compressed_tensors_moe_wna16.py` |
-| E071 | `VLLM_MEOW_DENSE_EPI=1` (with E067) | yes | new `model_executor/layers/meow_dense_epi.py`, `meow_dense_gemm.py`, `models/qwen4_exp/nvidia/hyperconnection.py` |
-| E072 | `VLLM_MEOW_PLE_OVERLAP=1` (with E066); `VLLM_MEOW_PLE_CACHE_MIB=<MiB>` | overlap yes, cache no | `ple_meow.py`, `ple_meow_reader.c`, `ngram_embedding.py`, `host_staged_embedding.py` |
-| E074 | `VLLM_MEOW_MOE_FUSED_V2=1` (with E070) | yes | `meow_moefuse.cu`, `meow_moefuse.py` |
-| E075 | `VLLM_MEOW_DENSE_PF=1` (with E067) | no | `meow_dense_gemm.py`, `model.py` |
-| E077 | `VLLM_MEOW_QWEN4_THINK=1`, `VLLM_MEOW_QWEN4_EFFORT_MAP=<json>`, `VLLM_MEOW_QWEN4_PREFILL=1` | THINK and PREFILL yes | new `meow_qwen4.py`, `parser/qwen4.py`, `renderers/qwen4.py` |
-| E080 | `VLLM_MEOW_GFULL=1` or a list of `skew,argmax,ple_early` | yes (`1`) | new `meow_gfull.py`, new `model_executor/layers/meow_argmax.py`, new `models/qwen4_exp/nvidia/meow_ngram_ctx.py`, `logits_processor.py`, `model_state.py`, `meow_tp_bcast.py`, `model_runner.py` |
-| E081 | `VLLM_MEOW_MOE_FUSED_V3=1` (with E070) | yes | `meow_moefuse.cu`, `meow_moefuse.py`, `moe_runner.py` |
-| E083 | `VLLM_MEOW_TURN=` any of `tokmemo,inblock,lmcgate,steplog` | yes (all four) | new `meow_turn.py`, new `meow_lmcgate.py`, `tokenizers/hf.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`, `v1/kv_cache_interface.py`, `distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py`, `model_runner.py` |
-| E084 | `VLLM_MEOW_KV_EVICT_STORED=1` (B3, with LMCache's `LMCACHE_MEOW_EVICT_STORED=1`), `VLLM_MEOW_KV_B4=1` (B4) | yes (both) | new `meow_b4.py`, 15 files under `v1/core/`, `v1/attention/backends/`, `v1/worker/gpu/`, `model_executor/layers/mamba/`, `third_party/flash_linear_attention/ops/`, `models/qwen4_exp/*/ple_layer.py` |
-| E091 | with E070; `VLLM_MEOW_MOE_FUSED_STRICT=1` (optional) | no (our production build has the `libcudart.so` link E091 makes unnecessary) | `fused_moe/meow_moefuse.py` |
-| E059 | `VLLM_MEOW_ABL_VEC=<direction .safetensors>`, then `vllm_xargs {"meow_abl": a}` per request | the same mode, through our unpublished E079 code (second model name, a = 1.5) | new `meow_abl.py`, `envs.py`, `models/qwen4_exp/nvidia/model.py`, `v1/engine/input_processor.py`, `v1/worker/gpu/model_runner.py`; direction file in [`directions/`](directions/) |
-| E100 | `VLLM_MEOW_MOE_FUSED_V4=<bit mask>` (with E070, E074, E081; we use 32) | yes (32), since 2026-12-11 | `meow_moefuse.cu`, `meow_moefuse.py` |
-| E105a | none (DFlash2 probabilistic drafts only) | in the tree; production drafts with MTP | `v1/worker/gpu/spec_decode/dflash2/speculator.py` |
-| E105b | `VLLM_MEOW_DRAFT_CONF_LOG=<path>`, `VLLM_MEOW_DCUT=<table.json>` (DFlash2), `VLLM_MEOW_DCUT_GDN=1` | no (research tools) | new `meow_conf_log.py`, new `meow_dcut.py`, new `mamba/gdn/meow_gdn_skip.py`, `qwen_gdn_linear_attn.py`, `model_runner.py`, `spec_decode/speculator.py`, `dflash2/speculator.py`, `rejection_sampler.py` |
-| E105c | `VLLM_MEOW_DRAFT_VOCAB=<ids.json>` | yes, since 2026-12-11 | new `quantization/online/meow_prune.py`, `quantization/online/lm_head.py`, `logits_processor.py`, `spec_decode/dflash/utils.py`, `spec_decode/eagle/utils.py` |
-| E105d | `VLLM_MEOW_DRAFT_HEAD_QUANT=int8` (MTP), `VLLM_DFLASH_LM_HEAD_QUANT=int8` (DFlash2) | no | new `quantization/online/meow_int8_head.py`, `lm_head.py`, `dflash/utils.py`, `eagle/utils.py` |
-| E105e | with E067, DFlash2 drafter only | no (MTP is used) | `meow_dense_gemm_plans.py`, `model_executor/models/qwen3_dflash.py` |
-| E105f | `VLLM_MEOW_GDN_SPLIT=1`; needs `_meow_gdn_split.so` built from [`ext/meow_gdn_split/`](ext/meow_gdn_split/) | yes, since 2026-12-11 | new `mamba/gdn/meow_gdn_split.py`, `qwen_gdn_linear_attn.py` |
-| E105g | `VLLM_MEOW_DRAFT_TRUNC=1`, `VLLM_MEOW_DRAFT_FASTPROB=2`, `VLLM_MEOW_DRAFT_TOPK=1`, `VLLM_MEOW_DRAFT_TRUNC_KMAX=<K>` (we use 32), with speculative-config `draft_sample_method: probabilistic` | yes, since 2026-12-11 | new `spec_decode/meow_trunc.py`, new `meow_qrow.py`, new `meow_topk.py`, `spec_decode/speculator.py`, `model_runner.py` |
-| E105h | `VLLM_MEOW_EXACT_HEAD=1`; `VLLM_MEOW_HDUMP=<path>` (debug) | yes (exact head), since 2026-12-11 | new `v1/worker/gpu/sample/meow_exact_head.py`, `model_runner.py` |
-| E105i | `VLLM_MEOW_MTP_FC_REPL=1` | yes, since 2026-12-11 | `models/qwen4_exp/nvidia/mtp.py`, `meow_exact_head.py` |
-| E105j | `VLLM_MEOW_MTP_W8=1` (with E067) | no | `linear.py`, `meow_dense_gemm.py` |
-| E105k | `VLLM_MEOW_IPC_AG=1` | yes, since 2026-12-11 | new `v1/worker/gpu/meow_ipc_ag.py`, `meow_tp_bcast.py`, `meow_exact_head.py`, `spec_decode/speculator.py`, `model_executor/warmup/kernel_warmup.py` |
-| E105l | `VLLM_MEOW_DENSE_E4=1`, `VLLM_MEOW_DENSE_E4_DROP=1` (with E067) | no | new `model_executor/layers/meow_dense_e4.py`, `linear.py`, `meow_dense_gemm.py` |
-| E105m | none (not imported) | no | new `model_executor/layers/meow_hc_fused.py` |
-| E105n | `VLLM_MEOW_AR_COMBINE=1`; `VLLM_MEOW_AR_COMBINE_CHECK=1` (test) | yes (AR+combine),<br>since 2026&#8209;12&#8209;11 | new `model_executor/layers/meow_ar_combine.py`, `models/qwen4_exp/nvidia/model.py`, `hyperconnection.py`, `fused_moe/runner/moe_runner.py` |
-| E106 | `VLLM_MEOW_COW_GUARD` (default on; `0` = upstream) | yes, since 2026-12-11 | `v1/core/block_pool.py`, `v1/core/kv_cache_coordinator.py`, `v1/core/single_type_kv_cache_manager.py` |
-| E106 (patch 44) | the same `VLLM_MEOW_COW_GUARD` | yes, since 2026-12-12 | `v1/core/block_pool.py`, `v1/core/single_type_kv_cache_manager.py` |
-| E106c | `VLLM_MEOW_QSA_SM86` (default `1`, sm_86 only; `0` = upstream table) | yes, since 2026-12-12 | `models/qwen4_exp/nvidia/ops/qsa.py` |
-| E106 head fix | `VLLM_MEOW_HEAD_FIX=<fit .pt>` with `VLLM_MEOW_HEAD_FIX_MODE=fold` (with E105c) | yes, since 2026&#8209;12&#8209;12<br>(our fit file, not published) | new `quantization/online/meow_head_fix.py`, `quantization/online/lm_head.py` |
-| E106f | `VLLM_MEOW_QSA_WS_GUARD` (default `1`; `0` = upstream's single request) | yes, since 2026-12-12 (acts only when the budget does not fit) | `models/qwen4_exp/nvidia/ops/qsa_indexer.py` |
-| E106g | none of its own: active when `VLLM_MEOW_TURN` contains `inblock` (E083) | yes, since 2026-12-12 | `meow_turn.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py` |
-| E106h | `VLLM_MEOW_KV_B4_K=<k>`, `VLLM_MEOW_KV_B4_FREE=1` (with E084's B4; both unset by default) | yes (`4` and `1`), since 2026-12-13 | `meow_b4.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py` |
+| Patch | Switch | In production |
+|---|---|---|
+| E065a | none | yes |
+| E065b | --speculative-config method dflash; QWEN4_DFLASH_TAP | no |
+| E006a | VLLM_E006_SMALL_M=1 | no |
+| E006b | VLLM_MEOW_GDN_SPEC_VIEWS=1 | no |
+| E006c | with E006a | no |
+| E043 | VLLM_E006_FAST=1 | no |
+| E044 | VLLM_DFLASH_LM_HEAD_QUANT=nvfp4 | no |
+| E045 | speculative-config use_local_argmax_reduction: true | yes |
+| E046 | VLLM_FAST_TEXT_EMBEDS=1 | yes |
+| E047 | VLLM_GDN_SHORT_PREFILL_MAX=&lt;tokens&gt; | yes |
+| E058 | VLLM_MEOW_TP_SAMPLE_BCAST=1 | yes |
+| E066 | VLLM_MEOW_PLE_ASYNC=1, VLLM_MEOW_PLE_THREADS=&lt;n&gt;, VLLM_MEOW_PLE_STATS=&lt;steps&gt; | yes |
+| E067 | VLLM_MEOW_DENSE_GEMM=1 | yes |
+| E068 | VLLM_MEOW_MOE_MARLIN_CFG=&lt;json&gt;, VLLM_MEOW_MOE_SMALL_M=&lt;M&gt;, VLLM_MEOW_MOE_FUSED_ROUTE=&lt;M&gt; | no |
+| E069 | VLLM_MEOW_MOE_DET_ALIGN=1; VLLM_MEOW_DET_PROBE=&lt;dir&gt; | no |
+| E070 | VLLM_MEOW_MOE_FUSED=&lt;max M&gt;, VLLM_MEOW_MOE_FUSED_CACHE=&lt;dir&gt; | yes |
+| E071 | VLLM_MEOW_DENSE_EPI=1 | yes |
+| E072 | VLLM_MEOW_PLE_OVERLAP=1; VLLM_MEOW_PLE_CACHE_MIB=&lt;MiB&gt; | overlap yes, cache no |
+| E074 | VLLM_MEOW_MOE_FUSED_V2=1 | yes |
+| E075 | VLLM_MEOW_DENSE_PF=1 | no |
+| E077 | VLLM_MEOW_QWEN4_THINK=1, VLLM_MEOW_QWEN4_EFFORT_MAP=&lt;json&gt;, VLLM_MEOW_QWEN4_PREFILL=1 | THINK and PREFILL yes |
+| E080 | VLLM_MEOW_GFULL=1 or a list of skew,argmax,ple_early | yes |
+| E081 | VLLM_MEOW_MOE_FUSED_V3=1 | yes |
+| E083 | VLLM_MEOW_TURN= any of tokmemo,inblock,lmcgate,steplog | yes |
+| E084 | VLLM_MEOW_KV_EVICT_STORED=1, VLLM_MEOW_KV_B4=1 | yes |
+| E091 | with E070; VLLM_MEOW_MOE_FUSED_STRICT=1 | no |
+| E059 | VLLM_MEOW_ABL_VEC=&lt;direction .safetensors&gt;, then vllm_xargs {"meow_abl": a} per request | the same mode, through our unpublished E079 code |
+| E100 | VLLM_MEOW_MOE_FUSED_V4=&lt;bit mask&gt; | yes, since 2026&#8209;12&#8209;11 |
+| E105a | none | in the tree; production drafts with MTP |
+| E105b | VLLM_MEOW_DRAFT_CONF_LOG=&lt;path&gt;, VLLM_MEOW_DCUT=&lt;table.json&gt;, VLLM_MEOW_DCUT_GDN=1 | no |
+| E105c | VLLM_MEOW_DRAFT_VOCAB=&lt;ids.json&gt; | yes, since 2026&#8209;12&#8209;11 |
+| E105d | VLLM_MEOW_DRAFT_HEAD_QUANT=int8, VLLM_DFLASH_LM_HEAD_QUANT=int8 | no |
+| E105e | with E067, DFlash2 drafter only | no |
+| E105f | VLLM_MEOW_GDN_SPLIT=1; needs _meow_gdn_split.so built from [ext/meow_gdn_split/](ext/meow_gdn_split/) | yes, since 2026&#8209;12&#8209;11 |
+| E105g | VLLM_MEOW_DRAFT_TRUNC=1, VLLM_MEOW_DRAFT_FASTPROB=2, VLLM_MEOW_DRAFT_TOPK=1, VLLM_MEOW_DRAFT_TRUNC_KMAX=&lt;K&gt;, with speculative-config draft_sample_method: probabilistic | yes, since 2026&#8209;12&#8209;11 |
+| E105h | VLLM_MEOW_EXACT_HEAD=1; VLLM_MEOW_HDUMP=&lt;path&gt; | yes, since 2026&#8209;12&#8209;11 |
+| E105i | VLLM_MEOW_MTP_FC_REPL=1 | yes, since 2026&#8209;12&#8209;11 |
+| E105j | VLLM_MEOW_MTP_W8=1 | no |
+| E105k | VLLM_MEOW_IPC_AG=1 | yes, since 2026&#8209;12&#8209;11 |
+| E105l | VLLM_MEOW_DENSE_E4=1, VLLM_MEOW_DENSE_E4_DROP=1 | no |
+| E105m | none | no |
+| E105n | VLLM_MEOW_AR_COMBINE=1; VLLM_MEOW_AR_COMBINE_CHECK=1 | yes, since 2026&#8209;12&#8209;11 |
+| E106 | VLLM_MEOW_COW_GUARD | yes, since 2026&#8209;12&#8209;11 |
+| E106, patch 44 | the same VLLM_MEOW_COW_GUARD | yes, since 2026&#8209;12&#8209;12 |
+| E106c | VLLM_MEOW_QSA_SM86 | yes, since 2026&#8209;12&#8209;12 |
+| E106 head fix | VLLM_MEOW_HEAD_FIX=&lt;fit .pt&gt; with VLLM_MEOW_HEAD_FIX_MODE=fold | yes, since 2026&#8209;12&#8209;12 |
+| E106f | VLLM_MEOW_QSA_WS_GUARD | yes, since 2026&#8209;12&#8209;12 |
+| E106g | none of its own: active when VLLM_MEOW_TURN contains inblock | yes, since 2026&#8209;12&#8209;12 |
+| E106h | VLLM_MEOW_KV_B4_K=&lt;k&gt;, VLLM_MEOW_KV_B4_FREE=1 | yes, since 2026&#8209;12&#8209;13 |
+
+A patch whose switch is none is on when applied.
+
+<details>
+<summary><strong>Files of each patch, with defaults and conditions</strong></summary>
+
+Files are under `vllm/`.
+
+- **E065a**: files: `_custom_ops.py`
+- **E065b**: switch: `--speculative-config` method `dflash`; `QWEN4_DFLASH_TAP` (default `mix`); in production: no (MTP is used); files: `model_executor/models/config.py`, `models/qwen4_exp/nvidia/model.py`
+- **E006a**: files: new `model_executor/layers/mamba/gdn/small_m_bf16_gemm.py`, `model_executor/layers/linear.py`, `model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`
+- **E006b**: switch: `VLLM_MEOW_GDN_SPEC_VIEWS=1` (Triton route only); files: `qwen_gdn_linear_attn.py`, `third_party/flash_linear_attention/ops/fused_sigmoid_gating.py`
+- **E006c**: files: `small_m_bf16_gemm.py`, `linear.py`, `qwen_gdn_linear_attn.py`
+- **E043**: switch: `VLLM_E006_FAST=1` (with E006a); files: `small_m_bf16_gemm.py`
+- **E044**: switch: `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4` (DFlash2 only); files: `v1/worker/gpu/spec_decode/dflash/utils.py`
+- **E045**: files: `models/qwen4_exp/nvidia/mtp.py`
+- **E046**: files: `v1/worker/gpu/mm/encoder_runner.py`, `v1/worker/gpu/model_states/default.py`
+- **E047**: switch: `VLLM_GDN_SHORT_PREFILL_MAX=<tokens>` (we use 256); files: `qwen_gdn_linear_attn.py`, `fused_sigmoid_gating.py`, `model_executor/warmup/qwen_triton_warmup.py`
+- **E058**: files: new `v1/worker/gpu/meow_tp_bcast.py`, `v1/worker/gpu/model_runner.py`
+- **E066**: switch: `VLLM_MEOW_PLE_ASYNC=1`, `VLLM_MEOW_PLE_THREADS=<n>` (we use 32), `VLLM_MEOW_PLE_STATS=<steps>` (log only); files: new `models/qwen4_exp/nvidia/ple_meow.py`, new `ple_meow_reader.c`, `ngram_embedding.py`
+- **E067**: files: new `model_executor/layers/meow_dense_gemm.py`, new `meow_dense_gemm_plans.py`, `linear.py`, `vocab_parallel_embedding.py`
+- **E068**: switch: `VLLM_MEOW_MOE_MARLIN_CFG=<json>` (C1), `VLLM_MEOW_MOE_SMALL_M=<M>` (C2), `VLLM_MEOW_MOE_FUSED_ROUTE=<M>` (C3); files: new `model_executor/layers/fused_moe/meow_moe.py`, `fused_moe/experts/marlin_moe.py`, `fused_moe/router/fused_topk_router.py`, `linear.py`, `models/qwen4_exp/nvidia/model.py`
+- **E069**: in production: no (test tools); files: new `meow_det_probe.py`, `envs.py`, `marlin_moe.py`, `meow_moe.py`, `model.py`
+- **E070**: switch: `VLLM_MEOW_MOE_FUSED=<max M>` (we use 32), `VLLM_MEOW_MOE_FUSED_CACHE=<dir>`; files: new `fused_moe/meow_moefuse.cu`, new `meow_moefuse.py`, `fused_moe/runner/moe_runner.py`, `envs.py`, `compressed_tensors_moe_wna16.py`
+- **E071**: switch: `VLLM_MEOW_DENSE_EPI=1` (with E067); files: new `model_executor/layers/meow_dense_epi.py`, `meow_dense_gemm.py`, `models/qwen4_exp/nvidia/hyperconnection.py`
+- **E072**: switch: `VLLM_MEOW_PLE_OVERLAP=1` (with E066); `VLLM_MEOW_PLE_CACHE_MIB=<MiB>`; files: `ple_meow.py`, `ple_meow_reader.c`, `ngram_embedding.py`, `host_staged_embedding.py`
+- **E074**: switch: `VLLM_MEOW_MOE_FUSED_V2=1` (with E070); files: `meow_moefuse.cu`, `meow_moefuse.py`
+- **E075**: switch: `VLLM_MEOW_DENSE_PF=1` (with E067); files: `meow_dense_gemm.py`, `model.py`
+- **E077**: files: new `meow_qwen4.py`, `parser/qwen4.py`, `renderers/qwen4.py`
+- **E080**: in production: yes (`1`); files: new `meow_gfull.py`, new `model_executor/layers/meow_argmax.py`, new `models/qwen4_exp/nvidia/meow_ngram_ctx.py`, `logits_processor.py`, `model_state.py`, `meow_tp_bcast.py`, `model_runner.py`
+- **E081**: switch: `VLLM_MEOW_MOE_FUSED_V3=1` (with E070); files: `meow_moefuse.cu`, `meow_moefuse.py`, `moe_runner.py`
+- **E083**: in production: yes (all four); files: new `meow_turn.py`, new `meow_lmcgate.py`, `tokenizers/hf.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`, `v1/kv_cache_interface.py`, `distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py`, `model_runner.py`
+- **E084**: switch: `VLLM_MEOW_KV_EVICT_STORED=1` (B3, with LMCache's `LMCACHE_MEOW_EVICT_STORED=1`), `VLLM_MEOW_KV_B4=1` (B4); in production: yes (both); files: new `meow_b4.py`, 15 files under `v1/core/`, `v1/attention/backends/`, `v1/worker/gpu/`, `model_executor/layers/mamba/`, `third_party/flash_linear_attention/ops/`, `models/qwen4_exp/*/ple_layer.py`
+- **E091**: switch: with E070; `VLLM_MEOW_MOE_FUSED_STRICT=1` (optional); in production: no (our production build has the `libcudart.so` link E091 makes unnecessary); files: `fused_moe/meow_moefuse.py`
+- **E059**: in production: the same mode, through our unpublished E079 code (second model name, a = 1.5); files: new `meow_abl.py`, `envs.py`, `models/qwen4_exp/nvidia/model.py`, `v1/engine/input_processor.py`, `v1/worker/gpu/model_runner.py`; direction file in [`directions/`](directions/)
+- **E100**: switch: `VLLM_MEOW_MOE_FUSED_V4=<bit mask>` (with E070, E074, E081; we use 32); in production: yes (32), since 2026-12-11; files: `meow_moefuse.cu`, `meow_moefuse.py`
+- **E105a**: switch: none (DFlash2 probabilistic drafts only); files: `v1/worker/gpu/spec_decode/dflash2/speculator.py`
+- **E105b**: switch: `VLLM_MEOW_DRAFT_CONF_LOG=<path>`, `VLLM_MEOW_DCUT=<table.json>` (DFlash2), `VLLM_MEOW_DCUT_GDN=1`; in production: no (research tools); files: new `meow_conf_log.py`, new `meow_dcut.py`, new `mamba/gdn/meow_gdn_skip.py`, `qwen_gdn_linear_attn.py`, `model_runner.py`, `spec_decode/speculator.py`, `dflash2/speculator.py`, `rejection_sampler.py`
+- **E105c**: files: new `quantization/online/meow_prune.py`, `quantization/online/lm_head.py`, `logits_processor.py`, `spec_decode/dflash/utils.py`, `spec_decode/eagle/utils.py`
+- **E105d**: switch: `VLLM_MEOW_DRAFT_HEAD_QUANT=int8` (MTP), `VLLM_DFLASH_LM_HEAD_QUANT=int8` (DFlash2); files: new `quantization/online/meow_int8_head.py`, `lm_head.py`, `dflash/utils.py`, `eagle/utils.py`
+- **E105e**: in production: no (MTP is used); files: `meow_dense_gemm_plans.py`, `model_executor/models/qwen3_dflash.py`
+- **E105f**: files: new `mamba/gdn/meow_gdn_split.py`, `qwen_gdn_linear_attn.py`
+- **E105g**: switch: `VLLM_MEOW_DRAFT_TRUNC=1`, `VLLM_MEOW_DRAFT_FASTPROB=2`, `VLLM_MEOW_DRAFT_TOPK=1`, `VLLM_MEOW_DRAFT_TRUNC_KMAX=<K>` (we use 32), with speculative-config `draft_sample_method: probabilistic`; files: new `spec_decode/meow_trunc.py`, new `meow_qrow.py`, new `meow_topk.py`, `spec_decode/speculator.py`, `model_runner.py`
+- **E105h**: switch: `VLLM_MEOW_EXACT_HEAD=1`; `VLLM_MEOW_HDUMP=<path>` (debug); in production: yes (exact head), since 2026-12-11; files: new `v1/worker/gpu/sample/meow_exact_head.py`, `model_runner.py`
+- **E105i**: files: `models/qwen4_exp/nvidia/mtp.py`, `meow_exact_head.py`
+- **E105j**: switch: `VLLM_MEOW_MTP_W8=1` (with E067); files: `linear.py`, `meow_dense_gemm.py`
+- **E105k**: files: new `v1/worker/gpu/meow_ipc_ag.py`, `meow_tp_bcast.py`, `meow_exact_head.py`, `spec_decode/speculator.py`, `model_executor/warmup/kernel_warmup.py`
+- **E105l**: switch: `VLLM_MEOW_DENSE_E4=1`, `VLLM_MEOW_DENSE_E4_DROP=1` (with E067); files: new `model_executor/layers/meow_dense_e4.py`, `linear.py`, `meow_dense_gemm.py`
+- **E105m**: switch: none (not imported); files: new `model_executor/layers/meow_hc_fused.py`
+- **E105n**: switch: `VLLM_MEOW_AR_COMBINE=1`; `VLLM_MEOW_AR_COMBINE_CHECK=1` (test); in production: yes (AR+combine), since 2026-12-11; files: new `model_executor/layers/meow_ar_combine.py`, `models/qwen4_exp/nvidia/model.py`, `hyperconnection.py`, `fused_moe/runner/moe_runner.py`
+- **E106**: switch: `VLLM_MEOW_COW_GUARD` (default on; `0` = upstream); files: `v1/core/block_pool.py`, `v1/core/kv_cache_coordinator.py`, `v1/core/single_type_kv_cache_manager.py`
+- **E106, patch 44**: files: `v1/core/block_pool.py`, `v1/core/single_type_kv_cache_manager.py`
+- **E106c**: switch: `VLLM_MEOW_QSA_SM86` (default `1`, sm_86 only; `0` = upstream table); files: `models/qwen4_exp/nvidia/ops/qsa.py`
+- **E106 head fix**: switch: `VLLM_MEOW_HEAD_FIX=<fit .pt>` with `VLLM_MEOW_HEAD_FIX_MODE=fold` (with E105c); in production: yes, since 2026-12-12 (our fit file, not published); files: new `quantization/online/meow_head_fix.py`, `quantization/online/lm_head.py`
+- **E106f**: switch: `VLLM_MEOW_QSA_WS_GUARD` (default `1`; `0` = upstream's single request); in production: yes, since 2026-12-12 (acts only when the budget does not fit); files: `models/qwen4_exp/nvidia/ops/qsa_indexer.py`
+- **E106g**: switch: none of its own: active when `VLLM_MEOW_TURN` contains `inblock` (E083); files: `meow_turn.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`
+- **E106h**: switch: `VLLM_MEOW_KV_B4_K=<k>`, `VLLM_MEOW_KV_B4_FREE=1` (with E084's B4; both unset by default); in production: yes (`4` and `1`), since 2026-12-13; files: `meow_b4.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`
+
+</details>
 
 With every switch unset, each patch except E065a, E065b, E105a, E106, E106c and E106f runs the
 upstream code path. E065a changes one call so that it works with the merge base's library; E065b
@@ -1005,12 +1064,12 @@ together against v2, in one test session on 2026-12-12 before the swap (sampled 
 our agent requests, v2's production flags in both arms plus the head-fix switches in the v2.1
 arm, KV pool 561,182 tokens in both):
 
-| Measure | v2 | v2.1 | Change<br>*(95% interval)* |
-|---|---:|---:|---:|
-| Decode tok/s, 1 request | 399.4 | 408.2 | +2.2%<br>*(−0.4 to +4.9)* |
-| Decode step, 1 request | 8.110&nbsp;ms | 8.068&nbsp;ms | −0.5%<br>*(−0.8 to −0.2)* |
-| Decode tok/s per stream, 4 requests | 217.5 | 225.8 | +3.8%<br>*(+1.6 to +6.1)* |
-| Aggregate tok/s, 4 requests | 676.8 | 689.8 | +1.9%<br>*(one pass each)* |
+|  | v2 | v2.1 | Change | 95% interval |
+|---|---:|---:|---:|---|
+| Decode tok/s, 1 request | 399.4 | 408.2 | +2.2% | −0.4 to +4.9 |
+| Decode step, 1 request | 8.110&nbsp;ms | 8.068&nbsp;ms | −0.5% | −0.8 to −0.2 |
+| Decode tok/s per stream, 4 requests | 217.5 | 225.8 | +3.8% | +1.6 to +6.1 |
+| Aggregate tok/s, 4 requests | 676.8 | 689.8 | +1.9% | one pass each |
 
 Intervals: paired by request, bootstrap over requests. The 1-request tok/s interval includes zero.
 0 errors in 81 requests in each of the four passes.
@@ -1092,11 +1151,17 @@ start: 562,153 tokens (start-log reading; 561,182 on v2 and v2.1).
 - Measured (2026-12-12), one RTX 3090, inputs built as upstream's QSA reference test builds them;
   time of one call (one layer) after a warm call, by logits budget:
 
-| Case | 512&nbsp;MiB | 128&nbsp;MiB | 16&nbsp;MiB | Kept cap<br>32&nbsp;MiB |
+| Case | 512&nbsp;MiB | 128&nbsp;MiB | 16&nbsp;MiB | Kept cap 32&nbsp;MiB |
 |---|---:|---:|---:|---:|
-| 2 requests, 1,094 rows,<br>140k context | 1.9&nbsp;ms<br>*(1 chunk)* | 2.1&nbsp;ms<br>*(2 chunks)* | 2.4&nbsp;ms<br>*(10 chunks)* | 2.2&nbsp;ms |
-| 1 request, 4,352 rows,<br>253,888 context | 11.5&nbsp;ms<br>*(3 chunks)* | 12.2&nbsp;ms<br>*(9 chunks)* | 22.2&nbsp;ms<br>*(66 chunks)* | 17.2&nbsp;ms |
-| 3 requests, 2,304 rows,<br>8k to 96k context | 1.8&nbsp;ms<br>*(1 chunk)* | 1.9&nbsp;ms<br>*(2 chunks)* | 2.6&nbsp;ms<br>*(14 chunks)* | 2.3&nbsp;ms |
+| 2 requests, 1,094 rows, 140k context | 1.9&nbsp;ms | 2.1&nbsp;ms | 2.4&nbsp;ms | 2.2&nbsp;ms |
+| 1 request, 4,352 rows, 253,888 context | 11.5&nbsp;ms | 12.2&nbsp;ms | 22.2&nbsp;ms | 17.2&nbsp;ms |
+| 3 requests, 2,304 rows, 8k to 96k context | 1.8&nbsp;ms | 1.9&nbsp;ms | 2.6&nbsp;ms | 2.3&nbsp;ms |
+
+| Chunks | 512&nbsp;MiB | 128&nbsp;MiB | 16&nbsp;MiB | Kept cap 32&nbsp;MiB |
+|---|---:|---:|---:|---:|
+| 2 requests, 1,094 rows, 140k context | 1 | 2 | 10 | — |
+| 1 request, 4,352 rows, 253,888 context | 3 | 9 | 66 | — |
+| 3 requests, 2,304 rows, 8k to 96k context | 1 | 2 | 14 | — |
 
   - The selected set per row is the same under every budget in the first two cases; in the third,
     one row differs in one index, and it also differs between two runs at 512 MiB (two candidates
@@ -1256,10 +1321,22 @@ pool at the v2.3 start: 562,153 tokens (start-log reading, as on v2.2).
 
 | Step | A: switches unset | B: K=4 and FREE |
 |---|---|---|
-| One computed prompt<br>*(99,941&nbsp;tokens = 92 blocks,<br>600 output tokens)* | 210 blocks held<br>while it writes | 118 blocks |
-| The same prompt again<br>*(served from the engine's<br>own cache)* | 118 blocks | 118 blocks |
-| A follow-up turn<br>*(53,990&nbsp;tokens,<br>10,176 of them cached)* | 111 blocks | 71 blocks |
-| 8 computed prompts at once<br>*(about 50,000&nbsp;tokens each,<br>1,000 output tokens each)* | • peak pool usage 0.934<br>• 0 preemptions<br>• the fifth to eighth prompt<br>waited for room (first tokens<br>after 27 to 42&nbsp;s)<br>• 45.2&nbsp;s in all | • all eight inside the pool<br>at once (first tokens<br>after 4.8 to 42.6&nbsp;s)<br>• pool full, 1 preemption<br>(below)<br>• 44.7&nbsp;s in all |
+| One computed prompt | 210 blocks held<br>while it writes | 118 blocks |
+| The same prompt again | 118 blocks | 118 blocks |
+| A follow-up turn | 111 blocks | 71 blocks |
+| 8 computed prompts at once | • peak pool usage 0.934<br>• 0 preemptions<br>• the fifth to eighth prompt<br>waited for room<br>• 45.2&nbsp;s in all | • all eight inside the pool<br>at once<br>• pool full, 1 preemption<br>• 44.7&nbsp;s in all |
+
+<details>
+<summary><strong>Conditions of the table</strong></summary>
+
+- **One computed prompt**: One computed prompt (99,941&nbsp;tokens = 92 blocks, 600 output tokens)
+- **The same prompt again**: The same prompt again (served from the engine's own cache)
+- **A follow-up turn**: A follow-up turn (53,990&nbsp;tokens, 10,176 of them cached)
+- **8 computed prompts at once**: 8 computed prompts at once (about 50,000&nbsp;tokens each, 1,000 output tokens each)
+- **8 computed prompts at once**, a: switches unset: • peak pool usage 0.934 • 0 preemptions • the fifth to eighth prompt waited for room (first tokens after 27 to 42&nbsp;s) • 45.2&nbsp;s in all
+- **8 computed prompts at once**, b: k=4 and free: • all eight inside the pool at once (first tokens after 4.8 to 42.6&nbsp;s) • pool full, 1 preemption (below) • 44.7&nbsp;s in all
+
+</details>
 
   - The one preemption in B: the request still in its prefill; it resumed from the engine's own
     cache, reply complete.

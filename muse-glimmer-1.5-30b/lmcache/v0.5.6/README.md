@@ -9,14 +9,28 @@ In our production since 2026-12-19 13:33 with
 [vLLM PR #71659](../../vllm/pr71659-23ead69/README.md), as one LMCache server for both cards. Rig,
 flags and results: [model README](../../README.md).
 
-| Patch | Switch | In production | Files (under `lmcache/`) |
-|---|---|---|---|
-| E014, E030, E033, E034, E062 | as on their cards | yes (`LMCACHE_MEOW_CKPT_K=16`, `L2_SYNC`, `LOCAL_SKIP`, `LOOKUP_WAIT_MS=5`, `RESERVE_FALLBACK`, `SYNC_EVICT`) | see the Qwen3.8-27B folder |
-| E041, E078 | none | yes | see the Qwen4-35B-A3B folder |
-| E084 | `LMCACHE_MEOW_EVICT_STORED=1` (vLLM process) | no, it is about Qwen4's state blocks | see the Qwen4-35B-A3B folder |
-| E085 | `LMCACHE_MEOW_RETRIEVE_RELOCK=1` (server) | yes | see the Qwen4-35B-A3B folder |
-| [`E112-window-checkpoints`](E112-window-checkpoints.patch) | with E014's `LMCACHE_MEOW_CKPT_K` (vLLM process) | yes | `integration/vllm/meow_checkpoint.py` |
-| [`E112-subpaged-attention-views`](E112-subpaged-attention-views.patch) | none | yes | `integration/vllm/kv_cache_group_edits.py` |
+| Patch | Switch | In production |
+|---|---|---|
+| E014, E030, E033, E034, E062 | as on their cards | yes |
+| E041, E078 | none | yes |
+| E084 | LMCACHE_MEOW_EVICT_STORED=1 | no, it is about Qwen4's state blocks |
+| E085 | LMCACHE_MEOW_RETRIEVE_RELOCK=1 | yes |
+| [E112-window-checkpoints](E112-window-checkpoints.patch) | with E014's LMCACHE_MEOW_CKPT_K | yes |
+| [E112-subpaged-attention-views](E112-subpaged-attention-views.patch) | none | yes |
+
+<details>
+<summary><strong>Files of each patch, with defaults and conditions</strong></summary>
+
+Files are under `lmcache/`.
+
+- **E014, E030, E033, E034, E062**: in production: yes (`LMCACHE_MEOW_CKPT_K=16`, `L2_SYNC`, `LOCAL_SKIP`, `LOOKUP_WAIT_MS=5`, `RESERVE_FALLBACK`, `SYNC_EVICT`); files: see the Qwen3.8-27B folder
+- **E041, E078**: files: see the Qwen4-35B-A3B folder
+- **E084**: switch: `LMCACHE_MEOW_EVICT_STORED=1` (vLLM process); files: see the Qwen4-35B-A3B folder
+- **E085**: switch: `LMCACHE_MEOW_RETRIEVE_RELOCK=1` (server); files: see the Qwen4-35B-A3B folder
+- **[E112-window-checkpoints](E112-window-checkpoints.patch)**: switch: with E014's `LMCACHE_MEOW_CKPT_K` (vLLM process); files: `integration/vllm/meow_checkpoint.py`
+- **[E112-subpaged-attention-views](E112-subpaged-attention-views.patch)**: files: `integration/vllm/kv_cache_group_edits.py`
+
+</details>
 
 ## Settings we run
 

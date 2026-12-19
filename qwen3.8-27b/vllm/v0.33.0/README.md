@@ -6,24 +6,46 @@ Rig and flags: [model README](../../README.md#test-rig).
 Scope: written for Qwen3.8-27B (48 GDN + 16 attention layers) with the DFlash2 drafter on
 2× RTX 3090 only; no attempt at generality. See [Scope](../../README.md#scope-one-model-one-rig).
 
-| Patch | Switch | Files |
-|---|---|---|
-| E003 | `VLLM_TRITON_FP8_SW_DEQUANT=1` | `v1/attention/backends/triton_attn.py`, `v1/attention/ops/triton_unified_attention.py` |
-| E005 | `VLLM_KV_GROUP_SIZE=<int>` | `v1/core/kv_cache_planning.py` |
-| E006a | on when applied (`VLLM_E006_SMALL_M=0` off, with E006c) | new `model_executor/layers/mamba/gdn/small_m_bf16_gemm.py`, `model_executor/layers/linear.py`, `model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py` |
-| E006b | on when applied | `model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`, `third_party/flash_linear_attention/ops/fused_sigmoid_gating.py` |
-| E006c | `VLLM_E006_SMALL_M=0` turns E006a/c off | `model_executor/layers/mamba/gdn/small_m_bf16_gemm.py`, `linear.py`, `qwen_gdn_linear_attn.py` |
-| E031 | `VLLM_E031_SWA_FINE_HITS=1` plus `--prefix-match-unit 64` | `v1/core/single_type_kv_cache_manager.py`, `v1/worker/utils.py`, `v1/worker/mamba_utils.py` (debug log) |
-| E042 | `VLLM_TRITON_SWA_3D=1` | `v1/attention/ops/triton_unified_attention.py`, `v1/attention/ops/triton_attention_helpers.py` |
-| E043 | `VLLM_E006_FAST=1` (optional `VLLM_E006_FAST_SPLIT_K=<int>`, default 80) | `model_executor/layers/mamba/gdn/small_m_bf16_gemm.py` |
-| E044 | `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4` | `config/speculative.py`, `v1/worker/gpu/spec_decode/dflash/utils.py`, `v1/spec_decode/llm_base_proposer.py` |
-| E045 | `VLLM_DFLASH_LOCAL_ARGMAX=1` | `model_executor/models/qwen3_dflash.py`, `v1/worker/gpu/spec_decode/speculator.py`, `v1/spec_decode/llm_base_proposer.py` |
-| E046 | `VLLM_FAST_TEXT_EMBEDS=1` | `v1/worker/gpu/model_states/default.py`, `v1/worker/gpu/mm/encoder_runner.py` |
-| E047 | `VLLM_GDN_SHORT_PREFILL_MAX=<tokens>` (we use 256) | `model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`, `third_party/flash_linear_attention/ops/fused_sigmoid_gating.py` |
-| E052 | `VLLM_E052_PLAN_NO_WAIT=1` | `v1/attention/backends/flashinfer.py`, new `v1/attention/backends/meow_e052.py`, new `v1/worker/gpu/meow_step_timing.py`, `v1/worker/gpu/model_runner.py` |
-| E053 | `VLLM_MEOW_MARLIN_WC=1` plus `VLLM_MEOW_MARLIN_LIB=<path to meow_wc.so>` | `model_executor/layers/quantization/utils/marlin_utils.py`; extension sources in [`ext/meow_wc/`](ext/meow_wc/) |
-| E058 | `VLLM_MEOW_TP_SAMPLE_BCAST=1` | new `v1/worker/gpu/meow_tp_bcast.py`, `v1/worker/gpu/model_runner.py` |
-| E059 | `VLLM_MEOW_ABL_VEC=<direction .npy>`, then `vllm_xargs {"meow_abl": a}` per request | new `meow_abl.py`, `envs.py`, `model_executor/models/qwen3_next.py`, `model_executor/models/qwen3_5.py`, `v1/worker/gpu/model_runner.py`, `v1/engine/input_processor.py`; direction file and its script in [`directions/`](directions/) |
+| Patch | Switch |
+|---|---|
+| E003 | VLLM_TRITON_FP8_SW_DEQUANT=1 |
+| E005 | VLLM_KV_GROUP_SIZE=&lt;int&gt; |
+| E006a | on when applied |
+| E006b | on when applied |
+| E006c | VLLM_E006_SMALL_M=0 turns E006a/c off |
+| E031 | VLLM_E031_SWA_FINE_HITS=1 plus --prefix-match-unit 64 |
+| E042 | VLLM_TRITON_SWA_3D=1 |
+| E043 | VLLM_E006_FAST=1 |
+| E044 | VLLM_DFLASH_LM_HEAD_QUANT=nvfp4 |
+| E045 | VLLM_DFLASH_LOCAL_ARGMAX=1 |
+| E046 | VLLM_FAST_TEXT_EMBEDS=1 |
+| E047 | VLLM_GDN_SHORT_PREFILL_MAX=&lt;tokens&gt; |
+| E052 | VLLM_E052_PLAN_NO_WAIT=1 |
+| E053 | VLLM_MEOW_MARLIN_WC=1 plus VLLM_MEOW_MARLIN_LIB=&lt;path to meow_wc.so&gt; |
+| E058 | VLLM_MEOW_TP_SAMPLE_BCAST=1 |
+| E059 | VLLM_MEOW_ABL_VEC=&lt;direction .npy&gt;, then vllm_xargs {"meow_abl": a} per request |
+
+<details>
+<summary><strong>Files of each patch, with defaults and conditions</strong></summary>
+
+- **E003**: files: `v1/attention/backends/triton_attn.py`, `v1/attention/ops/triton_unified_attention.py`
+- **E005**: files: `v1/core/kv_cache_planning.py`
+- **E006a**: switch: on when applied (`VLLM_E006_SMALL_M=0` off, with E006c); files: new `model_executor/layers/mamba/gdn/small_m_bf16_gemm.py`, `model_executor/layers/linear.py`, `model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`
+- **E006b**: files: `model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`, `third_party/flash_linear_attention/ops/fused_sigmoid_gating.py`
+- **E006c**: files: `model_executor/layers/mamba/gdn/small_m_bf16_gemm.py`, `linear.py`, `qwen_gdn_linear_attn.py`
+- **E031**: files: `v1/core/single_type_kv_cache_manager.py`, `v1/worker/utils.py`, `v1/worker/mamba_utils.py` (debug log)
+- **E042**: files: `v1/attention/ops/triton_unified_attention.py`, `v1/attention/ops/triton_attention_helpers.py`
+- **E043**: switch: `VLLM_E006_FAST=1` (optional `VLLM_E006_FAST_SPLIT_K=<int>`, default 80); files: `model_executor/layers/mamba/gdn/small_m_bf16_gemm.py`
+- **E044**: files: `config/speculative.py`, `v1/worker/gpu/spec_decode/dflash/utils.py`, `v1/spec_decode/llm_base_proposer.py`
+- **E045**: files: `model_executor/models/qwen3_dflash.py`, `v1/worker/gpu/spec_decode/speculator.py`, `v1/spec_decode/llm_base_proposer.py`
+- **E046**: files: `v1/worker/gpu/model_states/default.py`, `v1/worker/gpu/mm/encoder_runner.py`
+- **E047**: switch: `VLLM_GDN_SHORT_PREFILL_MAX=<tokens>` (we use 256); files: `model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`, `third_party/flash_linear_attention/ops/fused_sigmoid_gating.py`
+- **E052**: files: `v1/attention/backends/flashinfer.py`, new `v1/attention/backends/meow_e052.py`, new `v1/worker/gpu/meow_step_timing.py`, `v1/worker/gpu/model_runner.py`
+- **E053**: files: `model_executor/layers/quantization/utils/marlin_utils.py`; extension sources in [`ext/meow_wc/`](ext/meow_wc/)
+- **E058**: files: new `v1/worker/gpu/meow_tp_bcast.py`, `v1/worker/gpu/model_runner.py`
+- **E059**: files: new `meow_abl.py`, `envs.py`, `model_executor/models/qwen3_next.py`, `model_executor/models/qwen3_5.py`, `v1/worker/gpu/model_runner.py`, `v1/engine/input_processor.py`; direction file and its script in [`directions/`](directions/)
+
+</details>
 
 Paths are under `vllm/`.
 
@@ -34,7 +56,7 @@ Single-request decode step time, greedy, 300 tokens, LMCache off (2026-11-03/04)
 | 0.33.0 unpatched | 27.10–27.47 | 394,971 |
 | + E003 | 21.77–22.10 | 396,364 |
 | + E003 + E005 | 21.0–21.3 | 488,000 |
-| + E003 + E005 + E006a/b/c with `VLLM_E006_SMALL_M=0` | 21.15–21.4 | 488,000 |
+| + E003 + E005 + E006a/b/c with VLLM_E006_SMALL_M=0 | 21.15–21.4 | 488,000 |
 | + E003 + E005 + E006a/b/c | 19.74–19.91 | 488,000 |
 | 0.33.0 without speculative decoding, for reference | 14.23–14.31 | 633,831 |
 
@@ -53,9 +75,16 @@ Ryzen 5 5600 at 250 W). Same method, rows cumulative:
 | Setup | ms per step | KV pool tokens |
 |---|---|---|
 | 0.33.0 unpatched, upstream defaults | 25.11–26.03 | 393,229 |
-| + patch set v1 (E003, E005, E006a/b/c, E031, PCIe IPC all-reduce) | 18.25–18.29 | 486,666 |
-| + E042–E047 and upstream `VLLM_GDN_DECODE_KERNEL=triton` | 16.78–16.89 | not read |
+| + patch set v1 | 18.25–18.29 | 486,666 |
+| + E042–E047 and upstream VLLM_GDN_DECODE_KERNEL=triton | 16.78–16.89 | not read |
 | + E052, E053 = patch set v2 | 15.81–15.84 | 466,666 |
+
+<details>
+<summary><strong>Conditions of the table</strong></summary>
+
+- **+ patch set v1**: + patch set v1 (E003, E005, E006a/b/c, E031, PCIe IPC all-reduce)
+
+</details>
 
 The third row comes from an earlier window of the same day (3 runs; v1 read 18.33–18.36 and
 v2 15.80–15.82 ms there). The other three 2026-11-28 ranges are the minimum and maximum of

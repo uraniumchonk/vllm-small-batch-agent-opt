@@ -11,14 +11,26 @@ Rig and server flags: [model README](../../README.md#test-rig).
 Scope: written for Qwen3.8-27B (48 GDN + 16 attention layers) with the DFlash2 drafter on
 2× RTX 3090 only; no attempt at generality. See [Scope](../../README.md#scope-one-model-one-rig).
 
-| Patch | Switch | Files |
-|---|---|---|
-| E014 | `LMCACHE_MEOW_CKPT_K=<int>` in the vLLM process | new `lmcache/integration/vllm/meow_checkpoint.py`, `lmcache/integration/vllm/lmcache_mp_connector.py` |
-| E030 | `LMCACHE_MEOW_L2_SYNC=1` in the LMCache server | `lmcache/v1/distributed/l2_adapters/nixl_store_dynamic_l2_adapter.py` |
-| E033 | `LMCACHE_MEOW_LOCAL_SKIP=1` in the LMCache server and the vLLM process; `LMCACHE_MEOW_LOOKUP_WAIT_MS=<ms>` in the vLLM process | `lmcache/integration/vllm/lmcache_mp_connector.py`, `lmcache/integration/vllm/vllm_multi_process_adapter.py`, `lmcache/v1/distributed/api.py`, `lmcache/v1/distributed/storage_controllers/prefetch_controller.py`, `lmcache/v1/multiprocess/modules/lookup.py`, `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py` |
-| E034 | `LMCACHE_MEOW_RESERVE_FALLBACK=1` and `LMCACHE_MEOW_SYNC_EVICT=1` in the LMCache server (we run them with `--l2-store-policy default`) | `lmcache/v1/distributed/storage_controllers/prefetch_controller.py`, `lmcache/v1/distributed/storage_controllers/eviction_controller.py`, `lmcache/v1/distributed/storage_manager.py` |
-| E062 | none; on when applied (backport of upstream LMCache #5938) | `lmcache/integration/vllm/lmcache_mp_connector.py`, `lmcache/integration/vllm/lmcache_mp_metadata.py` |
-| kv_probe (test only, `test-only/`) | `LMCACHE_MEOW_KV_PROBE=1` in the LMCache server | `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py` |
+| Patch | Switch |
+|---|---|
+| E014 | LMCACHE_MEOW_CKPT_K=&lt;int&gt; in the vLLM process |
+| E030 | LMCACHE_MEOW_L2_SYNC=1 in the LMCache server |
+| E033 | LMCACHE_MEOW_LOCAL_SKIP=1 in the LMCache server and the vLLM process; LMCACHE_MEOW_LOOKUP_WAIT_MS=&lt;ms&gt; in the vLLM process |
+| E034 | LMCACHE_MEOW_RESERVE_FALLBACK=1 and LMCACHE_MEOW_SYNC_EVICT=1 in the LMCache server |
+| E062 | none; on when applied |
+| kv_probe, test only, test-only/ | LMCACHE_MEOW_KV_PROBE=1 in the LMCache server |
+
+<details>
+<summary><strong>Files of each patch, with defaults and conditions</strong></summary>
+
+- **E014**: files: new `lmcache/integration/vllm/meow_checkpoint.py`, `lmcache/integration/vllm/lmcache_mp_connector.py`
+- **E030**: files: `lmcache/v1/distributed/l2_adapters/nixl_store_dynamic_l2_adapter.py`
+- **E033**: files: `lmcache/integration/vllm/lmcache_mp_connector.py`, `lmcache/integration/vllm/vllm_multi_process_adapter.py`, `lmcache/v1/distributed/api.py`, `lmcache/v1/distributed/storage_controllers/prefetch_controller.py`, `lmcache/v1/multiprocess/modules/lookup.py`, `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py`
+- **E034**: switch: `LMCACHE_MEOW_RESERVE_FALLBACK=1` and `LMCACHE_MEOW_SYNC_EVICT=1` in the LMCache server (we run them with `--l2-store-policy default`); files: `lmcache/v1/distributed/storage_controllers/prefetch_controller.py`, `lmcache/v1/distributed/storage_controllers/eviction_controller.py`, `lmcache/v1/distributed/storage_manager.py`
+- **E062**: switch: none; on when applied (backport of upstream LMCache #5938); files: `lmcache/integration/vllm/lmcache_mp_connector.py`, `lmcache/integration/vllm/lmcache_mp_metadata.py`
+- **kv_probe, test only, test-only/**: files: `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py`
+
+</details>
 
 Build note: the 0.5.6 PyPI wheel's `lmcache.cuda_ops` is built against torch 2.13. Under
 torch 2.14 it fails to import (`undefined symbol

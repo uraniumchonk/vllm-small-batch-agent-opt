@@ -42,7 +42,7 @@ other drivers, NVLink.
 
 NVIDIA `p2pBandwidthLatencyTest` (cuda-samples 12.8), every pair of the four cards:
 
-| | P2P off | P2P on |
+|  | P2P off | P2P on |
 |---|---|---|
 | Unidirectional bandwidth | 10.0–11.1 GB/s | 26.31–26.32 GB/s |
 | Bidirectional bandwidth | 11.2–12.1 GB/s | 52.08–52.10 GB/s |
@@ -55,12 +55,10 @@ on all 12 ordered pairs, 0 bad elements on 12/12.
 
 Tensor parallel 2 on two RTX 3090 behind the switch, except the TP4 row.
 
-| Date, model, engine | Arms | Result |
-|---|---|---|
-| 2026-09-11, Qwen3.8-27B, vLLM 0.28.0, AWQ-INT4 + DFlash2 K=7 ([notes §11](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md)) | P2P with custom all-reduce vs stock module (host staging, PYNCCL only) | decode tok/s +22.0% and aggregate tok/s +20.8% (means over 12 configs); ITL p99 103.5 → 76.5 ms; n=1 code 211 → 265 tok/s, prose 64 → 74 |
-| 2026-09-16, Qwen3.8-27B, vLLM 0.28.0, TP4 on four RTX 3090 ([notes README](https://github.com/uraniumchonk/vllm-small-batch-agent-notes#pcie-p2p)) | P2P on vs `NCCL_P2P_DISABLE=1` + no custom all-reduce, one run per point | mean decode over 6 prompt types 164.4 vs 103.8 tok/s |
-| 2026-11-04, Qwen3.8-27B, vLLM 0.33.0 (E022, [07-multi-gpu-communication](../skills/engine-internals/references/07-multi-gpu-communication.md)) | two P2P all-reduce backends, per call at 80 KB | custom all-reduce 8.19 µs; FlashInfer PCIe IPC 3.30 µs; per decode step 1.34 vs 1.05 ms at 1 request, 3.32 vs 2.62 ms at 4 |
-| 2026-12-04, Qwen4-35B-A3B, PR #71659 tree without our patches, MTP 1, one run per level | FlashInfer PCIe IPC all-reduce vs `NCCL_P2P_DISABLE=1` + `--disable-custom-all-reduce` | aggregate tok/s at 1 request +10% (sweep, 210.99 vs 192.11) and +15% (single bench, 199.96 vs 173.83); 4 requests +12.5% (564.37 vs 501.54); 6 / 12 / 16 / 24 requests +20.6 / +29.2 / +17.6 / +30.7%; 8 requests +54.6% (the P2P-off arm read lower at 8 than at 6 requests: 586.77 vs 627.62) |
+- **2026-09-11, Qwen3.8-27B, vLLM 0.28.0, AWQ-INT4 + DFlash2 K=7 ([notes §11](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md)).** P2P with custom all-reduce vs stock module (host staging, PYNCCL only): decode tok/s +22.0% and aggregate tok/s +20.8% (means over 12 configs); ITL p99 103.5 → 76.5 ms; n=1 code 211 → 265 tok/s, prose 64 → 74.
+- **2026-09-16, Qwen3.8-27B, vLLM 0.28.0, TP4 on four RTX 3090 ([notes README](https://github.com/uraniumchonk/vllm-small-batch-agent-notes#pcie-p2p)).** P2P on vs `NCCL_P2P_DISABLE=1` + no custom all-reduce, one run per point: mean decode over 6 prompt types 164.4 vs 103.8 tok/s.
+- **2026-11-04, Qwen3.8-27B, vLLM 0.33.0 (E022, [07-multi-gpu-communication](../skills/engine-internals/references/07-multi-gpu-communication.md)).** two P2P all-reduce backends, per call at 80 KB: custom all-reduce 8.19 µs; FlashInfer PCIe IPC 3.30 µs; per decode step 1.34 vs 1.05 ms at 1 request, 3.32 vs 2.62 ms at 4.
+- **2026-12-04, Qwen4-35B-A3B, PR #71659 tree without our patches, MTP 1, one run per level.** FlashInfer PCIe IPC all-reduce vs `NCCL_P2P_DISABLE=1` + `--disable-custom-all-reduce`: aggregate tok/s at 1 request +10% (sweep, 210.99 vs 192.11) and +15% (single bench, 199.96 vs 173.83); 4 requests +12.5% (564.37 vs 501.54); 6 / 12 / 16 / 24 requests +20.6 / +29.2 / +17.6 / +30.7%; 8 requests +54.6% (the P2P-off arm read lower at 8 than at 6 requests: 586.77 vs 627.62).
 
 Our production environment for the 35B: `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`,
 `NCCL_P2P_DISABLE=0`, `NCCL_P2P_LEVEL=PXB`, `NCCL_CUMEM_ENABLE=0`
