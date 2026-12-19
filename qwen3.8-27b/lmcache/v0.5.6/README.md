@@ -1,11 +1,10 @@
 # LMCache 0.5.6
 
 Upstream: `LMCache/LMCache` tag `v0.5.6`. Apply order: [`series`](series).
-In our production since 2026-11-04 with [vLLM 0.33.0](../../vllm/v0.33.0/README.md).
-Patch set v2 (2026-11-28) did not change LMCache: production still runs this 0.5.6 series
-(E014, E030, E033, E034). The "in production since" lines below are those deploys, and they
-still describe the running server. E062 (in production since 2026-12-02) changes only the
-connector that runs inside the vLLM process; our LMCache server process runs the four-patch
+In our production from 2026-11-04 to 2026-12-05 (replaced by [Qwen4-35B-A3B](../../../qwen4-35b-a3b/README.md) and then [Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md)) with [vLLM 0.33.0](../../vllm/v0.33.0/README.md).
+Patch set v2 (2026-11-28) did not change LMCache: production ran this 0.5.6 series
+(E014, E030, E033, E034). E062 (from 2026-12-02) changes only the
+connector that runs inside the vLLM process; our LMCache server process ran the four-patch
 build.
 
 Rig and server flags: [model README](../../README.md#test-rig).

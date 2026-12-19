@@ -1,8 +1,7 @@
 # Qwen3.8-27B on 2× RTX 3090
 
 vLLM and LMCache patches for Qwen3.8-27B, a hybrid Gated DeltaNet (GDN) model, served
-with a DFlash2 speculative drafter. In our production since 2026-11-04 (E031 and E033 since 2026-11-13, E034 since 2026-11-14,
-patch set v2 = E042–E047, E052 and E053 since 2026-11-28, E058 and E059 since 2026-11-29, E062 since 2026-12-02).
+with a DFlash2 speculative drafter. Previous production stack (**2026-11-04 → 2026-12-05**, replaced by [Qwen4-35B-A3B](../qwen4-35b-a3b/README.md) and then [Muse Glimmer 1.5 30B](../muse-glimmer-1.5-30b/README.md); E031 and E033 from 2026-11-13, E034 from 2026-11-14, patch set v2 = E042–E047, E052 and E053 from 2026-11-28, E058 and E059 from 2026-11-29, E062 from 2026-12-02).
 
 Agents start at [AGENTS.md](../AGENTS.md). Every experiment behind these patches:
 [results](results/README.md); where a decode step's time goes:
@@ -43,9 +42,9 @@ enough detail to port it yourself.
 
 | Engine | Folder | Patches | Tested |
 |---|---|---|---|
-| vLLM 0.33.0 | [`vllm/v0.33.0`](vllm/v0.33.0/README.md) | v1: E003, E005, E006a, E006b, E006c, E031; v2 adds E042, E043, E044, E045, E046, E047, E052, E053; E058; E059 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 and E059 since 2026-11-29) |
-| vLLM 0.28.0 | [`vllm/v0.28.0`](vllm/v0.28.0/README.md) | E003 | A/B on 2026-11-03 |
-| LMCache 0.5.6 | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | E014, E030, E033, E034, E062, plus kv_probe (test only) | in our production since 2026-11-04 (E030 and E033 since 2026-11-13, E034 since 2026-11-14, E062 since 2026-12-02) |
+| vLLM 0.33.0 | [`vllm/v0.33.0`](vllm/v0.33.0/README.md) | v1: E003, E005, E006a, E006b, E006c, E031; v2 adds E042, E043, E044, E045, E046, E047, E052, E053; E058; E059 | previous production (2026&#8209;11&#8209;04 → 2026&#8209;12&#8209;05; v2 from 11&#8209;28) |
+| vLLM 0.28.0 | [`vllm/v0.28.0`](vllm/v0.28.0/README.md) | E003 | A/B on 2026&#8209;11&#8209;03 |
+| LMCache 0.5.6 | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | E014, E030, E033, E034, E062, plus kv_probe (test only) | previous production (2026&#8209;11&#8209;04 → 2026&#8209;12&#8209;05; E062 from 12&#8209;02) |
 
 | Patch | What it does | Switch | Measured on our rig |
 |---|---|---|---|
@@ -85,7 +84,7 @@ KV pool, start-log tokens: 393,229 unpatched, 486,666 with v1, 466,666 with v2 (
 v2 output is not bitwise identical to v1: KL 4.71e-4 over 1,125 tokens (top-1 99.56%, test instance)
 and 4.42e-4 over 915 tokens (99.45%, live instance).
 E041 is not in v2. kv_probe was not run on v2. More than 4 concurrent requests and preemption
-were not measured. The same comparison is in the repo landing page and in vllm-hybrid-mamba-notes.
+were not measured. The same comparison is in the repo landing page and in vllm-small-batch-agent-notes.
 
 ## Test rig
 
@@ -161,4 +160,4 @@ was applied or measured here, and our patches were not checked against it.
   the PyPI wheel 0.5.9rc3 (read 2026-12-02); E062 backports it to 0.5.6.
 
 Field notes on the same model and rig (version matrix, failure modes):
-[vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes).
+[vllm-small-batch-agent-notes](https://github.com/uraniumchonk/vllm-small-batch-agent-notes).

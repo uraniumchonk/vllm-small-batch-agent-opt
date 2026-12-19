@@ -10,7 +10,7 @@ hardware (Ryzen 9 5900X, GPUs at a 300 W limit), earlier rows with a Ryzen 5 560
 [step-anatomy.md](step-anatomy.md). How the numbers are taken:
 [measurement skill](../../skills/measurement/SKILL.md). Whole-stack benchmark tables and
 charts (all prompt types, concurrency levels, engine versions) are in the notes repo
-[vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes); this
+[vllm-small-batch-agent-notes](https://github.com/uraniumchonk/vllm-small-batch-agent-notes); this
 page keeps one outcome and the deciding numbers per experiment.
 
 Default setup for every row unless the row says otherwise:

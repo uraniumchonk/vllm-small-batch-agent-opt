@@ -9,7 +9,7 @@ Scope: written for Qwen4-35B-A3B (W4A16 experts, FP8 PLE table) with its MTP hea
 2× RTX 3090, TP2, PCIe only; no attempt at generality.
 
 We run this tree with the precompiled vLLM library of the merge base (E065a exists for that). In
-our production since 2026-12-05 07:47 together with [LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
+our production from 2026-12-05 07:47 to 2026-12-19 13:33 (replaced by [Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md)) together with [LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
 
 | Patch | Switch | In production | Files (under `vllm/`) |
 |---|---|---|---|
@@ -1136,7 +1136,7 @@ start: 562,153 tokens (start-log reading; 561,182 on v2 and v2.1).
   times, and four of the resumed requests took path 1: four engine exits between 08:00:57 and
   08:09:20. Before that morning the log had no preemption at all since v2 went live, which is why
   the fault was not seen earlier. Why the pool filled:
-  [field notes 11d](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/blob/main/FIELD_NOTES.md#11d-qwen4-35b-a3b-v22-cold-prompts-preemption-and-an-engine-exit-2026-12-12).
+  [field notes 11d](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md#11d-qwen4-35b-a3b-v22-cold-prompts-preemption-and-an-engine-exit-2026-12-12).
 - Change: a running request whose chunk satisfies the checkpoint rule only through the inblock
   column is given one token. The next chunk then starts off the 64-token grid, where the rule never
   holds, so the rest of that prefill runs with no checkpoint, as upstream runs it. The check is one
@@ -1197,7 +1197,7 @@ pool at the v2.3 start: 562,153 tokens (start-log reading, as on v2.2).
   - A prompt computed alone runs 4,352-token chunks whose boundaries never fall on that grid, so
     each chunk leaves four blocks that are written, never stored and held to the request's end:
     about one extra KV block per 1,088 uncached prompt tokens
-    ([field notes 11d](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/blob/main/FIELD_NOTES.md#11d-qwen4-35b-a3b-v22-cold-prompts-preemption-and-an-engine-exit-2026-12-12)).
+    ([field notes 11d](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md#11d-qwen4-35b-a3b-v22-cold-prompts-preemption-and-an-engine-exit-2026-12-12)).
 - Change: two switches.
   - `VLLM_MEOW_KV_B4_K=<k>`: the scheduler takes a side block only for a boundary the connector
     stores: every k-th block boundary and the prompt's last full block (LMCache's rule for

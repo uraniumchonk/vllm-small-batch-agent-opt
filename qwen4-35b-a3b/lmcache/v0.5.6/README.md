@@ -6,7 +6,7 @@ the five Qwen3.8-27B patches of this LMCache version, named by relative path
 [that folder](../../../qwen3.8-27b/lmcache/v0.5.6/README.md)), then adds the four patches here.
 `apply.sh` and `check-upstream.sh` read those paths as written; keep both model folders together.
 
-In our production since 2026-12-05 07:47 with [vLLM PR #71659](../../vllm/pr71659-23ead69/README.md),
+In our production from 2026-12-05 07:47 to 2026-12-19 13:33 (replaced by [Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md)) with [vLLM PR #71659](../../vllm/pr71659-23ead69/README.md),
 as a separate LMCache server for this model. Rig, flags and results: [model README](../../README.md).
 
 | Patch | Switch | In production | Files (under `lmcache/`) |

@@ -1,7 +1,7 @@
 # vLLM 0.33.0
 
 Upstream: `vllm-project/vllm` tag `v0.33.0`. Apply order: [`series`](series).
-In our production since 2026-11-04 (E031 since 2026-11-13; patch set v2 = E042–E047, E052 and E053 since 2026-11-28; E058 and E059 since 2026-11-29) together with [LMCache 0.5.6 + E014](../../lmcache/v0.5.6/README.md).
+In our production from 2026-11-04 to 2026-12-05 (replaced by [Qwen4-35B-A3B](../../../qwen4-35b-a3b/README.md) and then [Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md); E031 from 2026-11-13; patch set v2 = E042–E047, E052 and E053 from 2026-11-28; E058 and E059 from 2026-11-29) together with [LMCache 0.5.6 + E014](../../lmcache/v0.5.6/README.md).
 Rig and flags: [model README](../../README.md#test-rig).
 Scope: written for Qwen3.8-27B (48 GDN + 16 attention layers) with the DFlash2 drafter on
 2× RTX 3090 only; no attempt at generality. See [Scope](../../README.md#scope-one-model-one-rig).
@@ -40,7 +40,7 @@ Single-request decode step time, greedy, 300 tokens, LMCache off (2026-11-03/04)
 
 Each speculative step verifies up to 7 drafted tokens, so tokens per second depends on the
 acceptance rate. Tokens per second by prompt type, before and after:
-[vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes).
+[vllm-small-batch-agent-notes](https://github.com/uraniumchonk/vllm-small-batch-agent-notes).
 Every experiment behind these rows: [results](../../results/README.md).
 
 Correction 2026-11-07: the unpatched and + E003 rows first read 27.1–27.9 and 21.8–22.3 ms;
