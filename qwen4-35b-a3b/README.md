@@ -32,21 +32,38 @@ We test no other model, GPU, quantization, or parallel size, and we do not suppo
 
 ## Index
 
-| Engine | Folder | Patches | Status |
-|---|---|---|---|
-| **vLLM PR #71659**<br>*(head 23ead69)* | [vllm/pr71659&#8209;23ead69](vllm/pr71659-23ead69/README.md) | **49 patches total:**<br>• Bring-up: E065a, E065b<br>• Ported: E006a/b/c, E043–E047, E058<br>• New (12&#8209;05): E066–E075, E077, E080–E084<br>• Fix (12&#8209;05): E091 *(not in prod build)*<br>• Uncensored (12&#8209;06): E059<br>• v2 (12&#8209;11): E100, E105a–n, E106 *(tools off)*<br>• v2.1 (12&#8209;12): E106, E106c<br>• v2.2 (12&#8209;12): E106f, E106g<br>• v2.3 (12&#8209;13): E106h | Previous<br>*(12&#8209;05 → 12&#8209;19;<br>v2.3 12&#8209;13 → 12&#8209;19)* |
-| **LMCache 0.5.6** | [lmcache/v0.5.6](lmcache/v0.5.6/README.md) | **9 patches total:**<br>• 27B set: E014, E030, E033, E034, E062<br>• New: E041, E078, E084, E085 | Previous<br>*(12&#8209;05 → 12&#8209;19)* |
+| Engine | Patches | In production |
+|---|---:|---:|
+| [vLLM, PR #71659](vllm/pr71659-23ead69/README.md) | 49 | 2026-12-05 to 12-19 |
+| [LMCache 0.5.6](lmcache/v0.5.6/README.md) | 9 | 2026-12-05 to 12-19 |
+
+The vLLM set applies to the pull request at head `23ead69`:
+
+| vLLM set | Cards |
+|---|---|
+| Bring-up | E065a, E065b |
+| Ported from the 27B set | E006a/b/c, E043–E047, E058 |
+| New, 12-05 | E066–E075, E077, E080–E084 |
+| Fix, 12-05, not in the production build | E091 |
+| Uncensored switch, 12-06 | E059 |
+| v2, 12-11 | E100, E105a–n, E106 with its tools off |
+| v2.1, 12-12 | E106, E106c |
+| v2.2, 12-12 | E106f, E106g |
+| v2.3, 12-13 | E106h |
+
+LMCache has E014, E030, E033, E034 and E062 from the 27B set; E041, E078, E084 and E085 are new.
 
 ### v2.1 against v2 (2026-12-12, one session)
 
 v2.1 = v2 + patches 44–46 ([cards](vllm/pr71659-23ead69/README.md#cards-v21-patches-4446-in-production-since-2026-12-12)). Both trees in one test session with their production flags, sampled replay of 81 of our agent requests (not published); change paired by request with its 95% interval:
 
-| Metric | v2 | v2.1 |
-|---|---:|---:|
-| **Decode tok/s, 1 req** | 399.4 | **408.2** *(+2.2%; −0.4 to +4.9)* |
-| **Per-stream decode tok/s, 4 req** | 217.5 | **225.8** *(+3.8%; +1.6 to +6.1)* |
+|  | v2 | v2.1 | Change | 95% interval |
+|---|---:|---:|---:|---:|
+| Decode tok/s at 1 request | 399.4 | **408.2** | +2.2% | −0.4 to +4.9 |
+| Step at 1 request | 8.110&nbsp;ms | **8.068&nbsp;ms** | −0.5% | −0.8 to −0.2 |
+| tok/s per stream at 4 requests | 217.5 | **225.8** | +3.8% | +1.6 to +6.1 |
 
-The 1-request interval includes zero; decode step 8.110 → 8.068 ms (−0.5%; −0.8 to −0.2), aggregate at 4 requests 676.8 → 689.8 tok/s (+1.9%, one pass each), 0 errors in 81 requests in each pass ([results](results/README.md#v21-against-v2-2026-12-12-one-session)).
+The 1-request tok/s interval includes zero; aggregate at 4 requests 676.8 → 689.8 tok/s (+1.9%, one pass each), 0 errors in 81 requests in each pass ([results](results/README.md#v21-against-v2-2026-12-12-one-session)).
 
 v2.2 (2026-12-12 10:20 to 2026-12-13 00:27) = v2.1 + patches 47–48, two engine-exit fixes ([cards](vllm/pr71659-23ead69/README.md#cards-v22-patches-4748-in-production-since-2026-12-12)); they act only where v2.1 ended the engine. v2.3 (production 2026-12-13 00:28 to 12-19 13:33) = v2.2 + patch 49 ([card](vllm/pr71659-23ead69/README.md#cards-v23-patch-49-in-production-since-2026-12-13)): a request that computes its prompt holds about its prompt's KV blocks plus a fixed number instead of about twice its prompt's blocks. Neither was timed.
 
@@ -57,25 +74,36 @@ v2.2 (2026-12-12 10:20 to 2026-12-13 00:27) = v2.1 + patches 47–48, two engine
 - Each arm ran on its own freshly emptied test LMCache, so no measured run restored the other build's state (the cause of the first run's broken replies, status above).
 - Same production model folder, one window, no unpublished code switched on, one run per version. Details: [`results/README.md`](results/README.md#v2-against-v1-2026-12-11-one-window).
 
-| Metric | v1 | v2 |
+|  | v1 | v2 |
 |---|---:|---:|
-| **Decode tok/s, sampled replay**<br>*(1 req, 41 agent requests, not published)* | 339.7 | **387.9** *(+14.2%)* |
-| **Decode step**<br>*(same replay)* | 8.56&nbsp;ms | **8.24&nbsp;ms** |
-| **Accepted draft tokens / step**<br>*(same replay)* | 1.919 | **2.211** |
-| **Aggregate tok/s at temperature 0**<br>*(six bench prompts, 1 / 2 / 4 / 8 req)* | 322.3 / 488.5<br>781.1 / 1,171.2 | 340.1 / 481.0<br>817.5 / 1,171.2 |
-| **KV pool**<br>*(production engine, 262,144 max context)* | 584,403 tokens | 561,182 tokens *(v2.1 the same;<br>v2.2 and v2.3 562,153)* |
+| Decode tok/s, sampled replay | 339.7 | **387.9** |
+| Decode step, same replay | 8.56&nbsp;ms | **8.24&nbsp;ms** |
+| Accepted drafts per step | 1.919 | **2.211** |
+| tok/s at temperature 0, 1 request | 322.3 | **340.1** |
+| 2 requests | 488.5 | 481.0 |
+| 4 requests | 781.1 | **817.5** |
+| 8 requests | 1,171.2 | 1,171.2 |
+| KV pool, tokens | 584,403 | 561,182 |
+
+The replay is 41 of our agent requests, one at a time, not published; v2 decodes 14.2% faster on it. Temperature 0 is the batch over six bench prompts. The KV pool is the production engine's at 262,144 context: v2.1 has the same, v2.2 and v2.3 have 562,153.
 
 The sampled replay and `typev2` suite (results page) are the v2-vs-v1 comparison; the temperature-0 sweep repeats the 2026-12-05 method and undersells v2, whose probabilistic drafts lose ~10% on temperature-0 requests ([E105g card](vllm/pr71659-23ead69/README.md#e105g-probabilistic-mtp-drafts-cut-to-the-requests-top-k--top-p-in-two-kernels)).
 
 ### Summary of measured results (2026-12-05)
 
-| Metric | Result | Details |
-|---|---|---|
-| **Aggregate tok/s**<br>*(1 / 2 / 4 / 8 req)* | **282.0&nbsp;/&nbsp;457.8**<br>**741.4&nbsp;/&nbsp;1,130.3** | • vs unpatched PR tree, MTP off: 125.1 / 222.3 / 387.1 / 630.7 *(2.25×–1.79×)*<br>• vs third-party no-NVLink, MTP 1: 173.1 / 293.1 / 523.7 / 779.4 *(1.63×–1.45×)*<br>• One run per level |
-| **Decode step**<br>*(1 req, MTP 2)* | **7.49&nbsp;ms** | 290.2 tok/s per stream, 1.17 accepted draft tokens/step |
-| **KV pool** | **597,328&nbsp;tokens** | BF16 KV at 262,144-token context limit |
-| **Short agent turn TTFT**<br>*(128K cached)* | **62–73&nbsp;ms** | Down from 121–295&nbsp;ms |
-| **Concurrent LMCache restores** | **0 / 36 failed** | Down from 2 / 36 before E085 |
+| tok/s at | No patches | Third party | Ours | vs none | vs third party |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 125.1 | 173.1 | **282.0** | 2.25× | 1.63× |
+| 2 | 222.3 | 293.1 | **457.8** | 2.06× | 1.56× |
+| 4 | 387.1 | 523.7 | **741.4** | 1.92× | 1.42× |
+| 8 | 630.7 | 779.4 | **1,130.3** | 1.79× | 1.45× |
+
+|  | Before | Ours |
+|---|---:|---:|
+| Small turn on a 128K chat | 121–295&nbsp;ms | **62–73&nbsp;ms** |
+| Failed restores out of 36 | 2 | **0** |
+
+One run per level, whole batch at 1 to 8 requests. No patches is the PR build with MTP off, third party its README settings for cards without NVLink with MTP 1, ours MTP 2. At 1 request a step took **7.49&nbsp;ms** with 1.17 accepted drafts, 290.2 tok/s per stream. The KV pool held **597,328&nbsp;tokens** of BF16 KV at 262,144 context. The restores are concurrent LMCache restores, before and after E085.
 
 Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 
@@ -85,15 +113,23 @@ Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 
 ### Hardware & software stack
 
-| Component | Configuration |
+|  |  |
 |---|---|
-| **GPUs** | 2× RTX 3090 (sm_86), TP2 over PCIe, no NVLink bridge<br>Same machine and GPU settings as [Qwen3.8-27B test rig](../qwen3.8-27b/README.md#test-rig) |
-| **GPU interconnect** | Both cards in x16 slots of a PCIe Gen4 switch (Broadcom PEX88096), nvidia-smi topo PXB;<br>P2P OK, ~26 GB/s per direction. Driver 610.43.02, NVIDIA open kernel modules + GeForce P2P patch ([hardware/pcie-p2p.md](../hardware/pcie-p2p.md)) |
-| **CPU / RAM** | Ryzen 9 5900X, 125 GB |
-| **Storage** | PLE table files on a separate PCIe 4.0 NVMe SSD;<br>rest of checkpoint on another NVMe |
-| **Engine stack** | vLLM PR #71659 tree on the merge base's precompiled library<br>PyTorch 2.14.0+cu132, FlashInfer 0.7.6, Python 3.12.3<br>CUDA 13 toolkit for JIT builds from NVIDIA pip wheels (nvidia-cuda-nvcc, nvidia-cuda-runtime 13.2 under nvidia/cu13) |
-| **KV connector** | LMCacheMPConnector (kv_both, kv_load_failure_policy: recompute) |
-| **LMCache L2** | nixl_store_dynamic (POSIX, direct I/O)<br>Production L1 24&nbsp;GiB since 2026-12-12 (48 before): a full KV pool is 12.5&nbsp;GiB<br>of cached attention objects; a key read back from NVMe costs a median 2.4&nbsp;ms<br>*(12-05 measurements used a 40&nbsp;GB test server)* |
+| GPUs | 2× RTX 3090, TP2 over PCIe, no NVLink |
+| GPU link | PCIe Gen4 x16 switch, Broadcom PEX88096 |
+| P2P | about 26 GB/s per direction |
+| Driver | 610.43.02, NVIDIA open kernel modules |
+| CPU and RAM | Ryzen 9 5900X, 125 GB |
+| Storage | PLE table on its own PCIe 4.0 NVMe SSD |
+| vLLM | PR #71659 on the merge base's precompiled library |
+| Software | PyTorch 2.14.0+cu132, FlashInfer 0.7.6, Python 3.12.3 |
+| KV connector | LMCacheMPConnector, failed loads recompute |
+| LMCache L1 | 24&nbsp;GiB since 2026-12-12, 48 before |
+| LMCache L2 | nixl_store_dynamic, POSIX with direct I/O |
+
+- The machine and its GPU settings are those of the [Qwen3.8-27B test rig](../qwen3.8-27b/README.md#test-rig). P2P needs the GeForce P2P patch ([how it was set up](../hardware/pcie-p2p.md)); `nvidia-smi topo` shows PXB. The cards are `sm_86`.
+- JIT builds use the CUDA 13 toolkit from NVIDIA's pip wheels `nvidia-cuda-nvcc` and `nvidia-cuda-runtime` 13.2 under `nvidia/cu13`. The rest of the checkpoint sits on another NVMe.
+- The connector runs as `kv_both` with `kv_load_failure_policy: recompute`. A full KV pool is 12.5&nbsp;GiB of cached attention objects; a key read back from NVMe costs a median 2.4&nbsp;ms. The 12-05 measurements used a 40&nbsp;GB test server.
 
 ### Production flags
 

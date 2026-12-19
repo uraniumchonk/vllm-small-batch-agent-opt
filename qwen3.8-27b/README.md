@@ -40,36 +40,64 @@ enough detail to port it yourself.
 
 ## Index
 
-| Engine | Folder | Patches | Tested |
-|---|---|---|---|
-| vLLM 0.33.0 | [`vllm/v0.33.0`](vllm/v0.33.0/README.md) | v1: E003, E005, E006a, E006b, E006c, E031; v2 adds E042, E043, E044, E045, E046, E047, E052, E053; E058; E059 | previous production (2026&#8209;11&#8209;04 → 2026&#8209;12&#8209;05; v2 from 11&#8209;28) |
-| vLLM 0.28.0 | [`vllm/v0.28.0`](vllm/v0.28.0/README.md) | E003 | A/B on 2026&#8209;11&#8209;03 |
-| LMCache 0.5.6 | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | E014, E030, E033, E034, E062, plus kv_probe (test only) | previous production (2026&#8209;11&#8209;04 → 2026&#8209;12&#8209;05; E062 from 12&#8209;02) |
+| Engine | Patches | In production |
+|---|---|---|
+| [vLLM 0.33.0](vllm/v0.33.0/README.md), v1 | E003, E005, E006a, E006b, E006c, E031 | from 2026-11-04 |
+| v2 adds | E042, E043, E044, E045, E046, E047, E052, E053 | 11-28 to 12-05 |
+| beside the sets | E058, E059 | to 12-05 |
+| [vLLM 0.28.0](vllm/v0.28.0/README.md) | E003 | A/B on 2026-11-03 |
+| [LMCache 0.5.6](lmcache/v0.5.6/README.md) | E014, E030, E033, E034, E062 | 2026-11-04 to 12-05 |
 
-| Patch | What it does | Switch | Measured on our rig |
-|---|---|---|---|
-| E003 | Triton attention reads fp8 e4m3 KV on pre-SM89 GPUs (software decode), so the drafter can leave FlashInfer and its per-step CPU sync | `VLLM_TRITON_FP8_SW_DEQUANT=1` | decode step 27.10–27.47 → 21.77–22.10 ms (0.33, greedy) |
-| E005 | Forces the hybrid KV cache group size instead of taking the smallest layer count (5 drafter layers) | `VLLM_KV_GROUP_SIZE=16` | KV pool 396,364 → 488,000 tokens (+23.1%) |
-| E006a/b/c | Small-M split-K Triton GEMM for GDN `in_proj_ba` during spec decode, dispatched at run time; GDN spec path uses views instead of copies | on when applied; `VLLM_E006_SMALL_M=0` turns E006a/c off | decode step 21.15–21.40 → 19.74–19.91 ms |
-| E031 | Prefix-cache hits on a 64-token grid inside the 1600-token block: the drafter's sliding-window group supports fine-grained lookup, and the copy-on-write block copy no longer skips the attention/drafter KV view that shares its start address with the GDN view | `VLLM_E031_SWA_FINE_HITS=1` plus `--prefix-match-unit 64` | agent turns with a fixed system prompt and tools (29.5K tokens): TTFT p50 796 → 230 ms, p90 1,247 → 538 ms; 64-grid hits vs recompute KL 6.7e-4 (concurrency noise floor 9.4e-4) |
-| E042 | The DFlash2 drafter's sliding-window Triton attention (non-causal, 8 queries per request) takes the 3D split-KV path; the fp8 scale is loaded once outside the tile loop | `VLLM_TRITON_SWA_3D=1` | per drafter attention layer 128.0 → 21.4 µs (1 request, 4K context); decode step together with E043 18.09–18.24 → 17.88–18.00 ms |
-| E043 | E006's small-M GEMM as one wave of 80 thread blocks, with the fp32 reduce and the bf16 store in one Triton kernel | `VLLM_E006_FAST=1` | per call 6.34 → 3.09 µs at M=8 |
-| E044 | The drafter gets an NVFP4 copy of the target's lm_head (W4A16 on Marlin on SM86); the target keeps its bf16 lm_head | `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4` | decode step 17.88–18.00 → 16.85–16.98 ms; that A/B's KV pool 489,333 → 470,666 tokens (−18,667). Production v2 reads 466,666, which is 20,000 below v1's 486,666; the other switches were not split out |
-| E045 | Draft tokens by local argmax on each TP rank instead of an all-gather of the full logits | `VLLM_DFLASH_LOCAL_ARGMAX=1` | step within run-to-run spread; output bitwise identical |
-| E046 | Text-only steps skip the multimodal embedding merge | `VLLM_FAST_TEXT_EMBEDS=1` | no measurable step change; output bitwise identical on text |
-| E047 | Prefill steps of at most 256 tokens run GDN through one in-place recurrent Triton kernel | `VLLM_GDN_SHORT_PREFILL_MAX=256` | TTFT for 39 new tokens 54.9 → 30.8 ms; 131 new tokens on a 9,856-token cached prefix 154.4 → 106.2 ms |
-| E052 | The target's FlashInfer decode plan is built for every candidate page count before the sequence-length sync, and a GPU kernel selects the matching one | `VLLM_E052_PLAN_NO_WAIT=1` | decode step −0.47 to −0.52 ms at 16K to 128K context; output bitwise identical |
-| E053 | Marlin W4A16 GEMMs with M ≤ 8 launch with one block per group of whole output columns (extension library built from `ext/meow_wc/`) | `VLLM_MEOW_MARLIN_WC=1`, `VLLM_MEOW_MARLIN_LIB=<meow_wc.so>` | decode step −0.29 to −0.46 ms at 16K to 128K context |
-| E058 | TP rank 0's draft tokens and sampler results are broadcast to the other ranks, so a per-rank difference in the drafter's compiled RMSNorm cannot split the ranks' KV lengths | `VLLM_MEOW_TP_SAMPLE_BCAST=1` | +0.08 ms per step at 1 request; length desyncs 2 in 4 inconsistent-cache runs without it, 0 with it; reported as vllm-project/vllm#70528 |
-| E059 | Per-request removal of one refusal direction from every residual-stream write (x − a·r(rᵀx)), so one process serves a normal and an uncensored model name; direction file in [`vllm/v0.33.0/directions/`](vllm/v0.33.0/directions/) | `VLLM_MEOW_ABL_VEC=<file>`, then `vllm_xargs {"meow_abl": a}` per request | judge-rated refusal, English harmful (n 100) 91% → 12%; harmless KL(top-20) 0.0048; +0.28 to +0.33 ms per step with the switch loaded |
-| E014 | LMCache stores GDN and drafter state only at checkpoint chunks; attention KV is stored for every chunk | `LMCACHE_MEOW_CKPT_K=4` | L2 bytes −43% on our workload |
-| E033 | LMCache lookups count the chunks vLLM already holds without loading or locking them, and vLLM waits a few ms for the lookup answer instead of two scheduler steps | `LMCACHE_MEOW_LOCAL_SKIP=1` (server and vLLM), `LMCACHE_MEOW_LOOKUP_WAIT_MS=5` (vLLM) | request after a 10K-token store 152 → 66 ms and 433 → 0 MB read; 4 parallel agent chains: logged lookup 396 → 31 ms, TTFT p90 5.5 → 4.1 s |
-| E034 | LMCache keeps stored chunks in L1 (`--l2-store-policy default`); a failed L1 allocation evicts unlocked objects at once and retries, and a reservation that still fails shortens the hit to an earlier checkpoint instead of dropping it to 0 | `LMCACHE_MEOW_RESERVE_FALLBACK=1`, `LMCACHE_MEOW_SYNC_EVICT=1` (server) | after vLLM drops a 10K-token prefix: 433.4 MB disk read, 372-390 ms -> 0 MB, 300-307 ms; 1 GB L1 stress: hits dropped to 0 twice upstream, never with E034 |
-| E062 | Backport of upstream LMCache #5938: the connector delays freeing a finished request's blocks only when a store was scheduled for it, so a request that only loaded KV no longer reaches vLLM's scheduler as both loaded and stored, which tripped a scheduler assert when its load failed or was aborted | none (on when applied) | fault-injected test: unpatched engine died at the 1st failed load and at the 2nd aborted load; patched 0 deaths in 6 failed and 80 aborted loads; decode step 16.08 → 16.07 ms (production, median) |
+The LMCache folder also has `kv_probe`, for tests only. E062 joined on 12-02.
+
+| Patch | What it does | Measured | Before | After |
+|---|---|---|---:|---:|
+| E003 | fp8 KV in Triton attention | step | 27.10–27.47&nbsp;ms | 21.77–22.10&nbsp;ms |
+| E005 | Sets the KV cache group size | KV pool | 396,364 | 488,000 |
+| E006a/b/c | Small-batch GEMM for the GDN layers | step | 21.15–21.40&nbsp;ms | 19.74–19.91&nbsp;ms |
+| E031 | Prefix hits on a 64-token grid | first token | 796&nbsp;ms | 230&nbsp;ms |
+| E042 | 3D path for the drafter's attention | drafter layer | 128.0&nbsp;µs | 21.4&nbsp;µs |
+| E043 | E006's GEMM as one wave | per call | 6.34&nbsp;µs | 3.09&nbsp;µs |
+| E044 | NVFP4 lm_head for the drafter | step | 17.88–18.00&nbsp;ms | 16.85–16.98&nbsp;ms |
+| E045 | Draft tokens by argmax on each card | step | — | same |
+| E046 | Text steps skip the image merge | step | — | same |
+| E047 | One kernel for short prefill steps | first token | 54.9&nbsp;ms | 30.8&nbsp;ms |
+| E052 | Attention plans without a GPU wait | step | — | −0.47 to −0.52&nbsp;ms |
+| E053 | Marlin GEMMs with fewer blocks | step | — | −0.29 to −0.46&nbsp;ms |
+| E058 | Both cards get the same tokens | desyncs | 2 | 0 |
+| E059 | Uncensored switch per request | English refusals | 91% | 12% |
+| E014 | GDN state only at checkpoints | L2 bytes | — | −43% |
+| E033 | Lookups skip what vLLM already holds | next request | 152&nbsp;ms | 66&nbsp;ms |
+| E034 | Stored chunks stay in L1 | prefix reload | 372–390&nbsp;ms | 300–307&nbsp;ms |
+| E062 | A failed load no longer ends the engine | on a failed load | engine dies | runs on |
+
+<details>
+<summary><strong>Each patch in full: what it does, its switch, every number</strong></summary>
+
+- **E003**: Triton attention reads fp8 e4m3 KV on pre-SM89 GPUs (software decode), so the drafter can leave FlashInfer and its per-step CPU sync. Switch: `VLLM_TRITON_FP8_SW_DEQUANT=1`. Measured: decode step 27.10–27.47 → 21.77–22.10 ms (0.33, greedy).
+- **E005**: Forces the hybrid KV cache group size instead of taking the smallest layer count (5 drafter layers). Switch: `VLLM_KV_GROUP_SIZE=16`. Measured: KV pool 396,364 → 488,000 tokens (+23.1%).
+- **E006a/b/c**: Small-M split-K Triton GEMM for GDN `in_proj_ba` during spec decode, dispatched at run time; GDN spec path uses views instead of copies. Switch: on when applied; `VLLM_E006_SMALL_M=0` turns E006a/c off. Measured: decode step 21.15–21.40 → 19.74–19.91 ms.
+- **E031**: Prefix-cache hits on a 64-token grid inside the 1600-token block: the drafter's sliding-window group supports fine-grained lookup, and the copy-on-write block copy no longer skips the attention/drafter KV view that shares its start address with the GDN view. Switch: `VLLM_E031_SWA_FINE_HITS=1` plus `--prefix-match-unit 64`. Measured: agent turns with a fixed system prompt and tools (29.5K tokens): TTFT p50 796 → 230 ms, p90 1,247 → 538 ms; 64-grid hits vs recompute KL 6.7e-4 (concurrency noise floor 9.4e-4).
+- **E042**: The DFlash2 drafter's sliding-window Triton attention (non-causal, 8 queries per request) takes the 3D split-KV path; the fp8 scale is loaded once outside the tile loop. Switch: `VLLM_TRITON_SWA_3D=1`. Measured: per drafter attention layer 128.0 → 21.4 µs (1 request, 4K context); decode step together with E043 18.09–18.24 → 17.88–18.00 ms.
+- **E043**: E006's small-M GEMM as one wave of 80 thread blocks, with the fp32 reduce and the bf16 store in one Triton kernel. Switch: `VLLM_E006_FAST=1`. Measured: per call 6.34 → 3.09 µs at M=8.
+- **E044**: The drafter gets an NVFP4 copy of the target's lm_head (W4A16 on Marlin on SM86); the target keeps its bf16 lm_head. Switch: `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4`. Measured: decode step 17.88–18.00 → 16.85–16.98 ms; that A/B's KV pool 489,333 → 470,666 tokens (−18,667). Production v2 reads 466,666, which is 20,000 below v1's 486,666; the other switches were not split out.
+- **E045**: Draft tokens by local argmax on each TP rank instead of an all-gather of the full logits. Switch: `VLLM_DFLASH_LOCAL_ARGMAX=1`. Measured: step within run-to-run spread; output bitwise identical.
+- **E046**: Text-only steps skip the multimodal embedding merge. Switch: `VLLM_FAST_TEXT_EMBEDS=1`. Measured: no measurable step change; output bitwise identical on text.
+- **E047**: Prefill steps of at most 256 tokens run GDN through one in-place recurrent Triton kernel. Switch: `VLLM_GDN_SHORT_PREFILL_MAX=256`. Measured: TTFT for 39 new tokens 54.9 → 30.8 ms; 131 new tokens on a 9,856-token cached prefix 154.4 → 106.2 ms.
+- **E052**: The target's FlashInfer decode plan is built for every candidate page count before the sequence-length sync, and a GPU kernel selects the matching one. Switch: `VLLM_E052_PLAN_NO_WAIT=1`. Measured: decode step −0.47 to −0.52 ms at 16K to 128K context; output bitwise identical.
+- **E053**: Marlin W4A16 GEMMs with M ≤ 8 launch with one block per group of whole output columns (extension library built from `ext/meow_wc/`). Switch: `VLLM_MEOW_MARLIN_WC=1`, `VLLM_MEOW_MARLIN_LIB=<meow_wc.so>`. Measured: decode step −0.29 to −0.46 ms at 16K to 128K context.
+- **E058**: TP rank 0's draft tokens and sampler results are broadcast to the other ranks, so a per-rank difference in the drafter's compiled RMSNorm cannot split the ranks' KV lengths. Switch: `VLLM_MEOW_TP_SAMPLE_BCAST=1`. Measured: +0.08 ms per step at 1 request; length desyncs 2 in 4 inconsistent-cache runs without it, 0 with it; reported as vllm-project/vllm#70528.
+- **E059**: Per-request removal of one refusal direction from every residual-stream write (x − a·r(rᵀx)), so one process serves a normal and an uncensored model name; direction file in [`vllm/v0.33.0/directions/`](vllm/v0.33.0/directions/). Switch: `VLLM_MEOW_ABL_VEC=<file>`, then `vllm_xargs {"meow_abl": a}` per request. Measured: judge-rated refusal, English harmful (n 100) 91% → 12%; harmless KL(top-20) 0.0048; +0.28 to +0.33 ms per step with the switch loaded.
+- **E014**: LMCache stores GDN and drafter state only at checkpoint chunks; attention KV is stored for every chunk. Switch: `LMCACHE_MEOW_CKPT_K=4`. Measured: L2 bytes −43% on our workload.
+- **E033**: LMCache lookups count the chunks vLLM already holds without loading or locking them, and vLLM waits a few ms for the lookup answer instead of two scheduler steps. Switch: `LMCACHE_MEOW_LOCAL_SKIP=1` (server and vLLM), `LMCACHE_MEOW_LOOKUP_WAIT_MS=5` (vLLM). Measured: request after a 10K-token store 152 → 66 ms and 433 → 0 MB read; 4 parallel agent chains: logged lookup 396 → 31 ms, TTFT p90 5.5 → 4.1 s.
+- **E034**: LMCache keeps stored chunks in L1 (`--l2-store-policy default`); a failed L1 allocation evicts unlocked objects at once and retries, and a reservation that still fails shortens the hit to an earlier checkpoint instead of dropping it to 0. Switch: `LMCACHE_MEOW_RESERVE_FALLBACK=1`, `LMCACHE_MEOW_SYNC_EVICT=1` (server). Measured: after vLLM drops a 10K-token prefix: 433.4 MB disk read, 372-390 ms -> 0 MB, 300-307 ms; 1 GB L1 stress: hits dropped to 0 twice upstream, never with E034.
+- **E062**: Backport of upstream LMCache #5938: the connector delays freeing a finished request's blocks only when a store was scheduled for it, so a request that only loaded KV no longer reaches vLLM's scheduler as both loaded and stored, which tripped a scheduler assert when its load failed or was aborted. Switch: none (on when applied). Measured: fault-injected test: unpatched engine died at the 1st failed load and at the 2nd aborted load; patched 0 deaths in 6 failed and 80 aborted loads; decode step 16.08 → 16.07 ms (production, median).
+
+</details>
 
 With the switch unset, E003, E005, E014, E031, E033, E034, E042–E047, E052, E053, E058 and E059 leave
 upstream behaviour unchanged. E062 has no switch: it is upstream LMCache's own fix, backported. Patch set v2 also sets upstream's own `VLLM_GDN_DECODE_KERNEL=triton`.
-The v2 switch lines in the table plus that one are the ten v2 switches (E053 contributes two variables); E058 adds an eleventh on 2026-11-29.
+The v2 switch lines in the list plus that one are the ten v2 switches (E053 contributes two variables); E058 adds an eleventh on 2026-11-29.
 
 Decode step of the whole set, greedy, 1 request, short prompt, LMCache off, 2026-11-28,
 Ryzen 9 5900X, GPU0/1 at a 300 W limit. The chart labels 25.1 ms and 15.8 ms are the fastest
@@ -88,17 +116,32 @@ were not measured. The same comparison is in the repo landing page and in vllm-s
 
 ## Test rig
 
-| | |
+|  |  |
 |---|---|
-| GPUs | 2× RTX 3090 (sm86), tensor parallel 2 over PCIe, GPU0/1 at a 300 W limit (250 W for every measurement dated before 2026-11-17) |
-| GPU interconnect | No NVLink bridge; peer-to-peer over a PCIe Gen4 switch (`nvidia-smi topo` PXB, P2P OK) with NVIDIA's open kernel modules and the GeForce P2P patch ([hardware/pcie-p2p.md](../hardware/pcie-p2p.md)) |
-| GPU unlock | GPU0/1 run with the GeForce half-rate FP16/BF16-with-FP32-accumulate tensor mode unlocked by the [gpu-unlock](https://github.com/Zagitta/gpu-unlock) kernel module: first on 2026-11-17, continuously since 2026-11-21; every measurement dated before 2026-11-17 is locked. Its A/B: `results/README.md`, Dead ends, last paragraph |
-| CPU | Ryzen 9 5900X (Ryzen 5 5600 for every measurement dated before 2026-11-17) |
-| Target | Qwen3.8-27B-AWQ-INT4: 48 GDN layers + 16 attention layers, `--attention-backend FLASHINFER` |
-| Drafter | DFlash2-W4A16-GPTQ (5 sliding-window layers), `method=dflash`, 7 speculative tokens, `attention_backend=TRITON_ATTN` |
-| vLLM flags | `--kv-cache-dtype fp8 --block-size 1600 --mamba-ssm-cache-dtype bfloat16 --max-num-seqs 4 --max-num-batched-tokens 2048 --enable-prefix-caching`; since 2026-11-13 also `--prefix-match-unit 64` (E031) |
-| LMCache | multiprocess server via `LMCacheMPConnector` (`kv_both`), `--chunk-size 1600 --engine-type default --separate-object-groups` |
-| Stack (0.33) | torch 2.14.0+cu132, Triton 3.8.0, FlashInfer 0.7.2.post1 |
+| GPUs | 2× RTX 3090, TP2 over PCIe, 300 W each |
+| GPU link | PCIe Gen4 switch with P2P, no NVLink |
+| CPU | Ryzen 9 5900X |
+| Target | Qwen3.8-27B-AWQ-INT4, 48 GDN and 16 attention layers |
+| Drafter | DFlash2-W4A16-GPTQ, 5 sliding-window layers, 7 tokens |
+| LMCache | multiprocess server, chunks of 1,600 tokens |
+| Software | torch 2.14.0+cu132, Triton 3.8.0, FlashInfer 0.7.2.post1 |
+
+Measurements dated before 2026-11-17 ran at 250 W on a Ryzen 5 5600, with the GPU tensor mode locked.
+
+<details>
+<summary><strong>Flags, unlock and drivers in full</strong></summary>
+
+- **GPUs**: 2× RTX 3090 (sm86), tensor parallel 2 over PCIe, GPU0/1 at a 300 W limit (250 W for every measurement dated before 2026-11-17)
+- **GPU interconnect**: No NVLink bridge; peer-to-peer over a PCIe Gen4 switch (`nvidia-smi topo` PXB, P2P OK) with NVIDIA's open kernel modules and the GeForce P2P patch ([hardware/pcie-p2p.md](../hardware/pcie-p2p.md))
+- **GPU unlock**: GPU0/1 run with the GeForce half-rate FP16/BF16-with-FP32-accumulate tensor mode unlocked by the [gpu-unlock](https://github.com/Zagitta/gpu-unlock) kernel module: first on 2026-11-17, continuously since 2026-11-21; every measurement dated before 2026-11-17 is locked. Its A/B: `results/README.md`, Dead ends, last paragraph
+- **CPU**: Ryzen 9 5900X (Ryzen 5 5600 for every measurement dated before 2026-11-17)
+- **Target**: Qwen3.8-27B-AWQ-INT4: 48 GDN layers + 16 attention layers, `--attention-backend FLASHINFER`
+- **Drafter**: DFlash2-W4A16-GPTQ (5 sliding-window layers), `method=dflash`, 7 speculative tokens, `attention_backend=TRITON_ATTN`
+- **vLLM flags**: `--kv-cache-dtype fp8 --block-size 1600 --mamba-ssm-cache-dtype bfloat16 --max-num-seqs 4 --max-num-batched-tokens 2048 --enable-prefix-caching`; since 2026-11-13 also `--prefix-match-unit 64` (E031)
+- **LMCache**: multiprocess server via `LMCacheMPConnector` (`kv_both`), `--chunk-size 1600 --engine-type default --separate-object-groups`
+- **Stack (0.33)**: torch 2.14.0+cu132, Triton 3.8.0, FlashInfer 0.7.2.post1
+
+</details>
 
 Measurements are single runs or short repeated runs on this one rig, under the dates in
 each card. The cards give ranges, not means.
