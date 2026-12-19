@@ -9,7 +9,7 @@ Scope: written for Qwen4-35B-A3B (W4A16 experts, FP8 PLE table) with its MTP hea
 2× RTX 3090, TP2, PCIe only; no attempt at generality.
 
 We run this tree with the precompiled vLLM library of the merge base (E065a exists for that). In
-our production from 2026-12-05 07:47 to 2026-12-19 13:33 (replaced by [Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md)) together with [LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
+our production since 2026-12-05 07:47, except 2026-12-19 13:33 to 2026-12-20 06:32 ([Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md) ran), together with [LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
 
 | Patch | Switch | In production |
 |---|---|---|

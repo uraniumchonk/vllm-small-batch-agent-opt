@@ -17,7 +17,7 @@ Conventions on this page:
 
 ## v2.1 against v2 (2026-12-12, one session)
 
-v2.1 (production 2026-12-12 06:18 to 10:20, then v2.2: v2.1 plus two engine-exit fixes, patches 47–48; 2026-12-13 00:28 to 12-19 13:33 v2.3: v2.2 plus patch 49, E106h; neither timed) is v2 plus patches 44–46 ([cards](../vllm/pr71659-23ead69/README.md#cards-v21-patches-4446-in-production-since-2026-12-12)):
+v2.1 (production 2026-12-12 06:18 to 10:20, then v2.2: v2.1 plus two engine-exit fixes, patches 47–48; since 2026-12-13 00:28 v2.3: v2.2 plus patch 49, E106h; neither timed) is v2 plus patches 44–46 ([cards](../vllm/pr71659-23ead69/README.md#cards-v21-patches-4446-in-production-since-2026-12-12)):
 
 - **Patches:** the E106 guard completed, E106c (sm_86 QSA tile table), the E106 head fix (a fitted correction folded into the draft lm_head; our fitted file is not published).
 - **Session:** both trees in one test session before the swap, with their production flags, KV pool 561,182 tokens; sampled replay of 81 of our agent requests (not published), at 1 request and then 4 at a time.

@@ -6,8 +6,8 @@ the same base as [our Qwen4-35B-A3B set](../../../qwen4-35b-a3b/vllm/pr71659-23e
 29 patches of this folder, 78 in all. Model support itself is patch 01, the file of vLLM PR #75696.
 Rig, flags and results: [model README](../../README.md). Written for
 Muse Glimmer 1.5 30B (NVFP4) with its DFlash-2 drafter on 2× RTX 3090, TP2, PCIe only; no attempt at
-generality. In our production since 2026-12-19 13:33, in the form of this folder since 20:11 the same
-day, together with [LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
+generality. In our production from 2026-12-19 13:33 to 2026-12-20 06:30, in the form of this folder from
+20:11, together with [LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
 
 ## Apply and build
 
@@ -74,7 +74,7 @@ and 17 (Codex) and the model file in 01 (vLLM PR #75696 by ruanslv; our changes 
 | [E112-28-step-clock-media](E112-28-step-clock-media.patch) | v4 | G |
 | [E112-29-draft-fit-per-batch](E112-29-draft-fit-per-batch.patch) | v4 | D |
 
-All 29 are in production. The patches with a switch, and what we set:
+All 29 are in v4. The patches with a switch, and what we set:
 
 - **04 split-step-exchange**: `VLLM_MEOW_CE_AR=1`, `VLLM_MEOW_DBO_IPC=1`, `VLLM_MEOW_DBO_COMM_SMS=<SMs>` (4), `VLLM_MEOW_MARLIN_G15=<library>`, `VLLM_MEOW_MARLIN_PLANS=<json>`; 0 SMs held back
 - **05 dflash-query-length**: `VLLM_MEOW_DFLASH_QLEN=1`, `VLLM_MEOW_DFLASH_QMIN=<positions>`; no minimum

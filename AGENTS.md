@@ -4,8 +4,9 @@ Entry point for coding agents. This repo holds patches for
 [vLLM](https://github.com/vllm-project/vllm) and [LMCache](https://github.com/LMCache/LMCache)
 that make one machine serve a few agents fast: 1 to 8 requests at a time, long conversations, many
 small turns, two GPUs without NVLink. They are made for one model at a time and come with the method
-we used to make and measure them. Muse Glimmer 1.5 30B is the model in our production; the two Qwen
-sets before it stay here with their numbers.
+we used to make and measure them. Qwen4-35B-A3B is the model in our production. Muse Glimmer 1.5 30B
+ran there from 2026-12-19 to 2026-12-20 and is kept ready to switch to; the Qwen3.8-27B set stays
+here with its numbers.
 
 - It is a small, specialized project and an index, not a fork. Each patch set is made for
   one model on one rig and makes no attempt at generality. Other models, GPUs,
@@ -23,18 +24,18 @@ sets before it stay here with their numbers.
 
 | Model | Folder | Engine version | Patches | Status |
 |---|---|---|---|---|
-| Muse Glimmer 1.5 30B (dense; 39 sliding-window and 13 global attention layers), NVFP4, FP8 KV on the global layers, DFlash-2 drafter with 3 to 15 drafts by request count, 2× RTX 3090, TP2 | [muse-glimmer-1.5-30b](muse-glimmer-1.5-30b/README.md) | vLLM PR #71659 head 23ead69 | the Qwen4-35B-A3B set (49, by relative path), then E112-01 to E112-29; the model file is that of vLLM PR #75696 | **in our production since 2026-12-19 13:33**, in its present form since 20:11 that day |
-| | | LMCache 0.5.6 | the Qwen4-35B-A3B set (9, by relative path), then E112 window checkpoints and E112 sub-paged attention views | in our production since 2026-12-19 13:33 |
+| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + PLE table (official BF16 since 2026-12-14, FP8 before), MTP (v2 to v2.3: 4 probabilistic drafts at 1–2 requests, 2 from 3 up; v1: 3 greedy drafts at 1–2 requests), 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build); E059 (uncensored switch, with its direction file, 2026-12-06); v2 (2026-12-11): E100, E105a–n, E106, research tools among them off; v2.1 (2026-12-12): E106 completion, E106c, E106 head fix; v2.2 (2026-12-12): E106f, E106g (engine-exit fixes); v2.3 (2026-12-13): E106h (B4 side blocks) | **in our production since 2026-12-05**, except 2026-12-19 13:33 to 2026-12-20 06:32 (Muse Glimmer ran); v2 from 2026-12-11 09:51, v2.1 from 2026-12-12 06:18, v2.2 from 2026-12-12 10:20, v2.3 from 2026-12-13 00:28 (a first v2 run, 06:05–07:54, was rolled back: v1 and v2 read each other's state from one LMCache store, whose key does not carry the draft count; the store is now emptied at every switch between builds) (the switches in its model README; production runs E059's mode through unpublished research code, E079) |
+| | | LMCache 0.5.6 | the Qwen3.8-27B set + E041, E078, E084, E085 | in our production since 2026-12-05, with the same gap |
+| Muse Glimmer 1.5 30B (dense; 39 sliding-window and 13 global attention layers), NVFP4, FP8 KV on the global layers, DFlash-2 drafter with 3 to 15 drafts by request count, 2× RTX 3090, TP2 | [muse-glimmer-1.5-30b](muse-glimmer-1.5-30b/README.md) | vLLM PR #71659 head 23ead69 | the Qwen4-35B-A3B set (49, by relative path), then E112-01 to E112-29; the model file is that of vLLM PR #75696 | in our production from 2026-12-19 13:33 to 2026-12-20 06:30, in its present form from 20:11; kept ready to switch to |
+| | | LMCache 0.5.6 | the Qwen4-35B-A3B set (9, by relative path), then E112 window checkpoints and E112 sub-paged attention views | in our production from 2026-12-19 13:33 to 2026-12-20 06:30 |
 | Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053; E058; E059 (uncensored switch, with its direction file) | in our production from 2026-11-04 to 2026-12-05 (E031 from 2026-11-13, v2 from 2026-11-28, E058 and E059 from 2026-11-29) |
 | | | LMCache 0.5.6 | E014, E030, E033, E034, E062 (+ kv_probe, test only) | in our production from 2026-11-04 to 2026-12-05, with vLLM 0.33.0 (E030 and E033 from 2026-11-13, E034 from 2026-11-14, E062 from 2026-12-02) |
 | | | vLLM 0.28.0 | E003 | A/B tested 2026-11-03; superseded by 0.33.0 |
-| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + PLE table (official BF16 since 2026-12-14, FP8 before), MTP (v2 to v2.3: 4 probabilistic drafts at 1–2 requests, 2 from 3 up; v1: 3 greedy drafts at 1–2 requests), 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build); E059 (uncensored switch, with its direction file, 2026-12-06); v2 (2026-12-11): E100, E105a–n, E106, research tools among them off; v2.1 (2026-12-12): E106 completion, E106c, E106 head fix; v2.2 (2026-12-12): E106f, E106g (engine-exit fixes); v2.3 (2026-12-13): E106h (B4 side blocks) | in our production from 2026-12-05 to 2026-12-19 13:33, v2 from 2026-12-11 09:51, v2.1 from 2026-12-12 06:18, v2.2 from 2026-12-12 10:20, v2.3 from 2026-12-13 00:28 (a first v2 run, 06:05–07:54, was rolled back: v1 and v2 read each other's state from one LMCache store, whose key does not carry the draft count; the store is now emptied at every switch between builds) (the switches in its model README; production ran E059's mode through unpublished research code, E079) |
-| | | LMCache 0.5.6 | the Qwen3.8-27B set + E041, E078, E084, E085 | in our production from 2026-12-05 to 2026-12-19 13:33 |
 
 What the Muse Glimmer 1.5 set did on our rig (2026-12-19; details in
 [results](muse-glimmer-1.5-30b/results/README.md)): decode step at 1/4/8 requests with 3.2K tokens of
 context 20.5 / 25.4 / 29.2 ms on the first two-card set-up (the 35B set and patches 01 to 04) →
-15.4 / 18.4 / 18.5 ms with the kernels production runs. Support for the model is
+15.4 / 18.4 / 18.5 ms with the kernels of v4. Support for the model is
 patch 01 itself; no number without patches was taken. First token of short turns while a 48K-token
 prompt is read: 11.5 to 16.0 s with vLLM's scheduling (4 turns) → 0.52 s median, 0.77 s at most
 (13 turns; patches 19 and 21). First token of a turn with 44 or 45 new tokens, one request, through
@@ -367,6 +368,7 @@ scripts/apply.sh qwen4-35b-a3b/vllm/pr71659-23ead69 /path/to/checkout --check  #
   the unpublished research code of the uncensored mode), the rest equal apart from comments and patch
   ids in log lines. Unit tests without a GPU 192 passed, 10 skipped; the patched tree answered on
   one RTX 3090, text only. It was not started on two cards (version README, "How the series was made").
+- 2026-12-20, 06:32: production went back to Qwen4-35B-A3B v2.3. No patch changed.
 - Every series applies with zero fuzz to its upstream tag (`check-upstream.sh`). The
   model README gives the date of the last check and whether the patched files equal the
   ones our production engine runs. Checked 2026-11-07: vLLM 0.33.0 wheel, 7 files;

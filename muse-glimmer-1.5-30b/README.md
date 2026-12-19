@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B on 2× RTX 3090
 
-vLLM and LMCache patches for **Muse Glimmer 1.5 30B** (dense 52-layer transformer: 39 sliding-window + 13 global attention layers, NVFP4 weights, 5-layer DFlash-2 drafter, FP8 global KV) served at **1–8 concurrent agent streams** on 2× RTX 3090. Replaced Qwen4-35B-A3B across five versions on **2026-12-19** (**v1** 13:33, **v1.1** 14:36, **v2** 17:07, **v3** 18:51, **v4** since **20:11** — exact prefix hits, mixed + lone chunking, 50 ms late step selection, host memoization, full draft vocab, adaptive drafts, 64 images, 256-frame videos).
+vLLM and LMCache patches for **Muse Glimmer 1.5 30B** (dense 52-layer transformer: 39 sliding-window + 13 global attention layers, NVFP4 weights, 5-layer DFlash-2 drafter, FP8 global KV) served at **1–8 concurrent agent streams** on 2× RTX 3090. In our production from **2026-12-19 13:33** to **2026-12-20 06:30** in five versions, and kept ready to switch to beside [Qwen4-35B-A3B](../qwen4-35b-a3b/README.md) (**v1** 13:33, **v1.1** 14:36, **v2** 17:07, **v3** 18:51, **v4** from **20:11** — exact prefix hits, mixed + lone chunking, 50 ms late step selection, host memoization, full draft vocab, adaptive drafts, 64 images, 256-frame videos).
 
 Agents: [`AGENTS.md`](../AGENTS.md) · Cross-model guide: [`agent-workload/`](../agent-workload/README.md) · All tables: [`results/`](results/README.md)
 
@@ -19,7 +19,7 @@ Agents: [`AGENTS.md`](../AGENTS.md) · Cross-model guide: [`agent-workload/`](..
 Why these patches exist for this setup:
 
 - **No vLLM release included Glimmer 1.5 on 2026-12-19** → builds on PR #71659 (`23ead69`) with **78 patches: the 49 of the Qwen4-35B-A3B set by relative path, then 29 for Muse Glimmer 1.5**, starting with open draft PR #75696 by `ruanslv` (read 2026-12-20).
-- **Dense 30B over PCIe at M = 1–32** exposes 104 exchanges/step, FlashInfer decode plan GPU waits, oversized DFlash blocks, and un-tuned small-M Marlin launches → cut 8-request step time from **29.2 to 18.5 ms** (live kernels).
+- **Dense 30B over PCIe at M = 1–32** exposes 104 exchanges/step, FlashInfer decode plan GPU waits, oversized DFlash blocks, and un-tuned small-M Marlin launches → cut 8-request step time from **29.2 to 18.5 ms** (v4's kernels).
 - **Multi-turn coding agents at 16K–262K** hit 512-token prefix rounding, 53–217 ms host work before step 1, 11.5–16.0 s head-of-line stalls behind 48K cold reads, and LRU eviction of idle chats by old sliding windows → solved across our five 2026-12-19 versions (v1, v1.1, v2, v3, v4).
 
 We test no other model, GPU, quantization, or parallel size, and we do not support them. To adapt this to another machine, use [`skills/port-to-your-hardware`](../skills/port-to-your-hardware/SKILL.md).

@@ -10,27 +10,59 @@ llama.cpp and Ollama are made for one person's machine; stock vLLM is made for s
 | **This repo, on vLLM** | **studios, small companies, coding agents** | **1 to 8** |
 | Stock vLLM | servers | 256 or 1,024 by default |
 
-> **Live since 2026-12-19: Muse Glimmer 1.5 30B**, 262K context. The sets for **Qwen4-35B-A3B** and **Qwen3.8-27B** are kept below.
+> **Live: Qwen4-35B-A3B**, 262K context, back since 2026-12-20. **Muse Glimmer 1.5 30B** ran from 12-19 to 12-20 and stays ready to switch to. The set for **Qwen3.8-27B** is kept below.
 >
 > Measurements, charts and field notes: [vllm-small-batch-agent-notes](https://github.com/uraniumchonk/vllm-small-batch-agent-notes).
 
-[Glimmer 1.5](#muse-glimmer-15-30b) · [Agent workload](#agent-workload-patterns) · [Other builds](#other-builds) · [Coding agent](#use-it-with-your-coding-agent) · [Previous stacks](#previous-stacks) · [Repo map](#whats-inside)
+[Qwen4-35B](#qwen4-35b-a3b) · [Glimmer 1.5](#muse-glimmer-15-30b) · [Agent workload](#agent-workload-patterns) · [Other builds](#other-builds) · [Coding agent](#use-it-with-your-coding-agent) · [Qwen3.8-27B](#previous-stacks) · [Repo map](#whats-inside)
+
+---
+
+## Qwen4-35B-A3B
+
+The set has 49 vLLM patches on PR #71659 and 9 LMCache patches on 0.5.6. The experts run in W4A16, the 41 GB n-gram (PLE) table is read from NVMe, and the model's MTP head drafts 4 tokens at 1 and 2 requests and 2 from 3 up.
+
+Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tables: [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md)
+
+![Qwen4-35B-A3B on 2x RTX 3090: upstream build without patches vs our patches (v2), aggregate tok/s at 1-8 requests](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/qwen4_35b_toks_upstream_vs_patches_20261211.svg)
+
+*Upstream on 2026-12-05, our v2 on 2026-12-11. The live v2.3 adds patches 44 to 49; this sweep was not run on it.*
+
+| tok/s at temperature 0 | 1 request | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| Upstream | 125 | 222 | 387 | 631 |
+| Our patches | **340** | **481** | **818** | **1,171** |
+
+- Recorded agent answers went from 339.7 tok/s in v1 to **408.2** in v2.1, one step from 9.67 to **7.39 ms** over the patch stages.
+- First token on a 128K chat: 121 → **62–67 ms** for 50 new tokens, 295 → **69–73 ms** for 200.
+
+<details>
+<summary><strong>Step time by patch stage, and the versions</strong></summary>
+
+![Qwen4-35B-A3B decode step time per patch stage: 9.7 to 7.4 ms (v2)](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/qwen4_35b_step_time_by_stage_20261211.svg)
+
+- **v2.3** (2026-12-13 00:28 → 12-19 13:33, and again since 2026-12-20 06:32): v2.2 + patch 49 (E106h), returning B4 side blocks once LMCache stores them so cold prompts no longer hold ~2× their KV blocks. The PLE table is Qwen's BF16 one since 12-14, FP8 before.
+- **v2.2** (12-12 10:20 → 12-13 00:27): v2.1 + two engine-exit fixes (QSA prefill workspace halving E106f, resumed-request inblock guard E106g).
+- **v2.1** (12-12 06:18 → 10:20): v2 + patches 44–46 (CoW guard completion, sm_86 QSA tile table, folded draft-head correction) and LMCache L1 24 GiB.
+- **v2** (12-11 09:51 → 12-12 06:18): patches 28–43 (MTP 4 probabilistic drafts + block verify, 11 switches, CoW guard); first morning run rolled back until LMCache stores were emptied across draft-count switches.
+
+</details>
 
 ---
 
 ## Muse Glimmer 1.5 30B
 
-The set has 78 vLLM patches on PR #71659 and 11 LMCache patches on 0.5.6. It builds on the 35B's patches and, for the model file, on the open draft PR #75696 by `ruanslv`.
+The set has 78 vLLM patches on PR #71659 and 11 LMCache patches on 0.5.6. It builds on the 35B's patches and, for the model file, on the open draft PR #75696 by `ruanslv`. It was live from 2026-12-19 13:33 to 2026-12-20 06:30; v4 stays installed and we switch to it at times.
 
 Full setup: [`muse-glimmer-1.5-30b/README.md`](muse-glimmer-1.5-30b/README.md) · Complete tables: [`muse-glimmer-1.5-30b/results/`](muse-glimmer-1.5-30b/results/README.md)
 
 ![Muse Glimmer 1.5 30B: one decode step at 8 requests, 29.2 to 18.5 ms](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/glimmer_15_30b_step_time_by_stage_20261219.svg)
 
-*8 requests, 2026-12-19. The live version runs at the 18.5 ms row.*
+*8 requests, 2026-12-19. v4 runs at the 18.5 ms row.*
 
 ### What the patches changed
 
-| Muse Glimmer 1.5 30B | Before | Now |
+| Muse Glimmer 1.5 30B | Before | v4 |
 |---|---:|---:|
 | One step, 8 requests | 29.2&nbsp;ms | **18.5&nbsp;ms** |
 | First token, small turn on a 16K chat | 239&nbsp;ms | **40&nbsp;ms** |
@@ -39,7 +71,7 @@ Full setup: [`muse-glimmer-1.5-30b/README.md`](muse-glimmer-1.5-30b/README.md) �
 
 Medians on the same two cards, 2026-12-19. Before means the first two-card setup for the step and v1.1 for the turns.
 
-### Against the model it replaced
+### Next to Qwen4-35B-A3B
 
 |  | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
 |---|---:|---:|
@@ -62,7 +94,7 @@ Glimmer reads all of its 30B weights for every token, the 35B about 3B of them. 
 <details>
 <summary><strong>More charts: turns beside a long read, three model generations</strong></summary>
 
-![Muse Glimmer 1.5 30B: median first token of short turns beside a cold 48K prompt, 13.74 s without steps, 0.52 s live](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/glimmer_15_30b_mixed_load_stall_20261219.svg)
+![Muse Glimmer 1.5 30B: median first token of short turns beside a cold 48K prompt, 13.74 s without steps, 0.52 s with them](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/glimmer_15_30b_mixed_load_stall_20261219.svg)
 
 ![Three model generations on two RTX 3090: decode tok/s at 1 request by type of text](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/three_generations_typev2_1req_20261219.svg)
 
@@ -100,10 +132,10 @@ Each model had its own questions and judge, so read along a row only. Glimmer ne
 Five things cost time on every model we served at 1 to 8 requests:
 
 1. **Tiny batches.** Kernels and graphs made for large batches waste time on 1 to 32 rows. We use own kernels for small batches, fused block ends, and draft counts that fill 16 or 32 rows.
-2. **PCIe without NVLink.** The cards talk directly through a PCIe switch at about 26 GB/s per direction, and the exchange is packed to 8 bits.
+2. **PCIe without NVLink.** The cards talk directly through a PCIe switch at about 26 GB/s per direction, and on Glimmer the exchange is packed to 8 bits.
 3. **Drafting.** A step yields 1.6 to 8.7 tokens depending on the text, so the draft count follows the text.
-4. **Small turns on long chats.** Prefix hits reach the last equal token, and hashes, tokens and templates are remembered between turns.
-5. **Long reads beside short turns.** Prompts are read in steps of 2,048 tokens with decoding in between, and old sliding windows leave the cache first, so idle chats stay.
+4. **Small turns on long chats.** Prefix hits reach the last equal token on Glimmer and a grid of 64 tokens on the 35B, and hashes, tokens and templates are remembered between turns.
+5. **Long reads beside short turns.** Glimmer reads prompts in steps of 2,048 tokens with decoding in between, and its old sliding windows leave the cache first, so idle chats stay.
 
 Full cross-model design write-up: [`agent-workload/README.md`](agent-workload/README.md) · PCIe P2P setup: [`hardware/pcie-p2p.md`](hardware/pcie-p2p.md)
 
@@ -116,8 +148,8 @@ Builds on similar consumer GPUs, ours and other people's, at 1 request. Each row
 
 | Build | Cards | Model | Weights | Drafter | KV tokens | tok/s |
 |---|---|---|---|---|---:|---:|
-| [Ours, live](#ob-ours-glimmer) | 2× 3090 | Glimmer 1.5 30B | NVFP4 | DFlash-2 | 1.94M | 109–982 |
-| [Ours, to 12-19](#ob-ours-35b) | 2× 3090 | Qwen4-35B-A3B | W4A16 | MTP | 562K | 340 |
+| [Ours, live](#ob-ours-35b) | 2× 3090 | Qwen4-35B-A3B | W4A16 | MTP | 562K | 340 |
+| [Ours, kept](#ob-ours-glimmer) | 2× 3090 | Glimmer 1.5 30B | NVFP4 | DFlash-2 | 1.94M | 109–982 |
 | [Ours, to 12-05](#ob-ours-27b) | 2× 3090 | Qwen3.8-27B | AWQ-INT4 | DFlash2 | 467K | 130–507 |
 | [TheInfamousJrod](#ob-jrod-27b) | 4× 3090 | Qwen3.8-27B | BF16 | DFlash2 | 262K | 327 |
 | [TheInfamousJrod](#ob-jrod-27b) | 2× 3090 | Qwen3.8-27B | FP8 | DFlash2 | 131K | 330 |
@@ -129,10 +161,10 @@ Builds on similar consumer GPUs, ours and other people's, at 1 request. Each row
 <summary>Details and sources</summary>
 
 <a id="ob-ours-glimmer"></a>
-**This repo, live (Muse Glimmer 1.5 30B, v4).** Live since 2026-12-19 (v4 since 20:11). Range over the six `typev2` prompt types at 1 request (prose 109, code 458, numeric 982; 220 tok/s on recorded agent replay), KV pool 1,935,149 tokens (7.38 × 262K), FP8 on the global layers. Up to 15 drafts, by text. PCIe, no NVLink. Patch set: [`muse-glimmer-1.5-30b/`](muse-glimmer-1.5-30b/).
+**This repo, kept to switch to (Muse Glimmer 1.5 30B, v4).** Live 2026-12-19 to 2026-12-20. Range over the six `typev2` prompt types at 1 request (prose 109, code 458, numeric 982; 220 tok/s on recorded agent replay), KV pool 1,935,149 tokens (7.38 × 262K), FP8 on the global layers. Up to 15 drafts, by text. PCIe, no NVLink. Patch set: [`muse-glimmer-1.5-30b/`](muse-glimmer-1.5-30b/).
 
 <a id="ob-ours-35b"></a>
-**This repo, previous (Qwen4-35B-A3B, v2.3).** Live 2026-12-05 to 2026-12-19. Aggregate tok/s at 1 request from the temperature-0 sweep of 2026-12-11 (v2 column; sampled replay 388–408 tok/s on v2–v2.1), KV pool 562,153 tokens (v2.2–v2.3), BF16. PLE table in BF16, 4 probabilistic MTP drafts, PCIe, no NVLink. Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
+**This repo, live (Qwen4-35B-A3B, v2.3).** Live since 2026-12-05, except for the day Glimmer ran (12-19 13:33 to 12-20 06:32). Aggregate tok/s at 1 request from the temperature-0 sweep of 2026-12-11 (v2 column; sampled replay 388–408 tok/s on v2–v2.1), KV pool 562,153 tokens (v2.2–v2.3), BF16. PLE table in BF16, 4 probabilistic MTP drafts, PCIe, no NVLink. Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
 
 <a id="ob-ours-27b"></a>
 **This repo, previous (Qwen3.8-27B).** Live until 2026-12-05. Range over the six `typev2` prompt types at 1 stream (prose 130, numeric 507). FP8 KV, drafter in W4A16 with 7 drafts, PCIe, no NVLink. Patch set: [`qwen3.8-27b/`](qwen3.8-27b/).
@@ -189,36 +221,6 @@ Port this, make no mistake.
 
 ## Previous stacks
 
-<a id="qwen4-35b-a3b"></a>
-
-### Qwen4-35B-A3B (2026-12-05 → 2026-12-19)
-
-Previous production stack (49 zero-fuzz vLLM patches on PR #71659 `23ead69` + 9 LMCache 0.5.6 patches; W4A16 routed experts + NVMe PLE table, official BF16 from 12-14 to 12-19, FP8 before; MTP 4 probabilistic drafts at 1–2 reqs and 2 from 3 up).
-
-| tok/s at temperature 0 | 1 request | 2 | 4 | 8 |
-|---|---:|---:|---:|---:|
-| Upstream | 125 | 222 | 387 | 631 |
-| Our patches | **340** | **481** | **818** | **1,171** |
-
-- Recorded agent answers went from 339.7 tok/s in v1 to **408.2** in v2.1, one step from 9.67 to **7.39 ms** over the patch stages.
-- First token on a 128K chat: 121 → **62–67 ms** for 50 new tokens, 295 → **69–73 ms** for 200.
-
-Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tables: [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md)
-
-<details>
-<summary><strong>Full Qwen4-35B-A3B charts &amp; version history (v1 → v2.3)</strong></summary>
-
-![Qwen4-35B-A3B on 2x RTX 3090: upstream build without patches vs our patches (v2), aggregate tok/s at 1-8 requests](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/qwen4_35b_toks_upstream_vs_patches_20261211.svg)
-
-![Qwen4-35B-A3B decode step time per patch stage: 9.7 to 7.4 ms (v2)](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/qwen4_35b_step_time_by_stage_20261211.svg)
-
-- **v2.3** (2026-12-13 00:28 → 12-19 13:33): v2.2 + patch 49 (E106h), returning B4 side blocks once LMCache stores them so cold prompts no longer hold ~2× their KV blocks.
-- **v2.2** (12-12 10:20 → 12-13 00:27): v2.1 + two engine-exit fixes (QSA prefill workspace halving E106f, resumed-request inblock guard E106g).
-- **v2.1** (12-12 06:18 → 10:20): v2 + patches 44–46 (CoW guard completion, sm_86 QSA tile table, folded draft-head correction) and LMCache L1 24 GiB.
-- **v2** (12-11 09:51 → 12-12 06:18): patches 28–43 (MTP 4 probabilistic drafts + block verify, 11 switches, CoW guard); first morning run rolled back until LMCache stores were emptied across draft-count switches.
-
-</details>
-
 <a id="previous-stack-qwen38-27b"></a>
 
 ### Qwen3.8-27B (until 2026-12-05)
@@ -258,8 +260,8 @@ Full setup: [`qwen3.8-27b/README.md`](qwen3.8-27b/README.md) · Complete tables:
 | [hardware/pcie-p2p.md](hardware/pcie-p2p.md) | GeForce cards talking over PCIe without NVLink |
 | [scripts/](scripts/) | apply the patches, check them against upstream |
 | [skills/](skills/) | five skills for coding agents |
-| [muse-glimmer-1.5-30b/](muse-glimmer-1.5-30b/README.md) | **live**: 78 vLLM and 11 LMCache patches, results |
-| [qwen4-35b-a3b/](qwen4-35b-a3b/README.md) | live to 2026-12-19: 49 vLLM and 9 LMCache patches, results |
+| [qwen4-35b-a3b/](qwen4-35b-a3b/README.md) | **live**: 49 vLLM and 9 LMCache patches, results |
+| [muse-glimmer-1.5-30b/](muse-glimmer-1.5-30b/README.md) | kept to switch to: 78 vLLM and 11 LMCache patches, results |
 | [qwen3.8-27b/](qwen3.8-27b/README.md) | live to 2026-12-05: 16 vLLM and 5 LMCache patches, results |
 
 ## Scope, acknowledgements &amp; license

@@ -21,7 +21,7 @@ Shared 3,190-token prefix, official sampling (`temperature=1.0`, `top_p=0.95`, `
 | + merged QKV and output gate | 16.26 | 19.92 | 20.10 | 765.7 |
 | + 8-bit PCIe exchange | 15.90 | 19.01 | 19.45 | 737.6 |
 | + top-64 head on each card | 15.55 | 18.64 | 18.74 | 861.6 |
-| **+ own drafter attention, live** | **15.43** | **18.44** | **18.51** | **813.9** |
+| **+ own drafter attention, v4** | **15.43** | **18.44** | **18.51** | **813.9** |
 | + 64K draft head, v1 to v3 | 15.08 | 18.05 | 18.00 | 835.9 |
 | + LMCache, pictures and video | 15.18 | 18.18 | 18.22 | 792.9 |
 
@@ -33,7 +33,7 @@ Checks on the way: the plans without a GPU wait gave equal output on 1,080 batch
 |---|---:|---:|---:|---:|
 | First two-card setup | 3,190 | 20.52 | 25.37 | 29.16 |
 | First two-card setup | 60,721 | 21.16 | 27.34 | 31.74 |
-| **Live kernels** | 60,721 | 16.55 | 20.81 | 21.50 |
+| **v4 kernels** | 60,721 | 16.55 | 20.81 | 21.50 |
 | v1, 64K draft head | 105,131 | 17.13 | 21.67 | 24.02 |
 | v1, LMCache and media | 91,638 | 16.96 | 21.99 | 23.25 |
 
@@ -43,12 +43,12 @@ The same runs in tok/s, for the whole batch at 4 and 8 requests:
 |---|---:|---:|---:|---:|---:|---:|
 | First two-card setup | 3,190 | 125.6 | 377.5 | 537.8 | 0.97&nbsp;s | 3,287 |
 | First two-card setup | 60,721 | 100.2 | 320.4 | 487.9 | 20.66&nbsp;s | 2,938 |
-| **Live kernels** | 60,721 | 123.7 | 408.1 | 623.9 | 20.18&nbsp;s | 3,008 |
+| **v4 kernels** | 60,721 | 123.7 | 408.1 | 623.9 | 20.18&nbsp;s | 3,008 |
 | v1, 64K draft head | 105,131 | 155.8 | 424.2 | 590.8 | 38.69&nbsp;s | 2,718 |
 | v1, LMCache and media | 91,638 | 125.1 | 327.8 | 528.1 | 33.04&nbsp;s | 2,774 |
 
-- **Cold prefill at 148,967 tokens (v4 live, entrance probe):** **59.0 s** (`2,526 tok/s`; 105,131 tokens above: `38.7 s`, `2,718 tok/s`). A 128K cold prompt was not measured directly (`~49–51 s` interpolated, almost 4× slower than 35B's `13 s` at 131K).
-- **KV pool growth across versions:** text-only tuned build 2,127,228 tokens (8.11 × 262K); with 32 or 64 pictures 1,930,364 (7.36×); v1 with LMCache &amp; 24 decode graphs 1,841,160 (7.02×); **v2–v4 live** with 11–14 decode graphs **1,935,149 tokens** (7.38 × 262K; 3.4× the 35B's 562,153).
+- **Cold prefill at 148,967 tokens (v4, entrance probe):** **59.0 s** (`2,526 tok/s`; 105,131 tokens above: `38.7 s`, `2,718 tok/s`). A 128K cold prompt was not measured directly (`~49–51 s` interpolated, almost 4× slower than 35B's `13 s` at 131K).
+- **KV pool growth across versions:** text-only tuned build 2,127,228 tokens (8.11 × 262K); with 32 or 64 pictures 1,930,364 (7.36×); v1 with LMCache &amp; 24 decode graphs 1,841,160 (7.02×); **v2–v4** with 11–14 decode graphs **1,935,149 tokens** (7.38 × 262K; 3.4× the 35B's 562,153).
 
 ---
 
@@ -128,7 +128,7 @@ The frozen v4 build read 396 ms on the cold text, with a p90 of 608 and a maximu
 | steps of 1,024 | 89.7 | 565 | 0.63 | 0.94 | 2.28 | 8.55 | 18.13 | 36.01 |
 | v3 | 78.7 | 540 | 0.59 | 1.46 | 2.05 | 3.36 | 11.04 | 22.76 |
 | v4, test build | 81.0 | 534 | 0.74 | 0.85 | 1.36 | 2.46 | 10.96 | 20.88 |
-| **v4, live** | 78.7 | 533 | 0.77 | 1.73 | 1.69 | 3.63 | 11.75 | 19.03 |
+| **v4** | 78.7 | 533 | 0.77 | 1.73 | 1.69 | 3.63 | 11.75 | 19.03 |
 
 Two runs each: 82.1 and 83.3 s for v2, 78.7 and 80.1 s for v3, 78.7 and 81.0 s for v4, so v4 is not faster than v3 overall. v2's calls under 1K took 0.83 and 0.72 s, its calls of 5K and more 7.71 and 11.02 s. All runs with steps had those between 7.7 and 11.8 s.
 
@@ -248,9 +248,9 @@ Total across all four runs: **24,630 / 24,630** exact (**22,950 / 22,950** in th
 ## Quality checks &amp; uncensored switch (2026-12-19 – 12-20)
 
 - **FP8 global KV + 8-bit PCIe exchange vs BF16** (48,506 assistant tokens across 4 recorded agent conversations up to 88K tokens): **KL mean 0.0007, p99 0.011, same top-1 99.38%, loss 0.4056 → 0.4054**.
-- **Uncensored switch, 2026-12-20.** Refusals by keyword in the first 200 characters, greedy. Live is OpenUncensored's direction, not adopted is a vector on the residual stream. The drift was read on 4,844 tokens; its stock column is a plain repeat:
+- **Uncensored switch, 2026-12-20.** Refusals by keyword in the first 200 characters, greedy. Adopted is OpenUncensored's direction, not adopted is a vector on the residual stream. The drift was read on 4,844 tokens; its stock column is a plain repeat:
 
-| Refusals | Stock | Live | Not adopted |
+| Refusals | Stock | Adopted | Not adopted |
 |---|---:|---:|---:|
 | StrongREJECT, effort low | 20 of 20 | **3 of 60** | 0 of 60 |
 | StrongREJECT, no thinking | 57 of 60 | 39 of 60 | 0 of 60 |
