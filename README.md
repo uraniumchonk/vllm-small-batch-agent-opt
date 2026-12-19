@@ -2,7 +2,7 @@
 
 vLLM and LMCache patches—plus a coding-agent playbook—for **low-concurrency local agent and small-team serving**, built and measured at **1–8 parallel streams** on **2× RTX 3090 (PCIe P2P through a switch, no NVLink)**.
 
-Most LLM serving tools target either personal desktop setups (`llama.cpp`, Ollama) or high-concurrency APIs: vLLM's `get_batch_defaults` (`vllm/engine/arg_utils.py`, PR #71659 head) sets `max_num_seqs=1024` on ≥70&nbsp;GiB GPUs (A100 excepted) and `256` on others (`"TODO: Tune the default values for other hardware"`). Below 128 concurrency on PCIe workstations, tiny-batch, PCIe, frontend, and cold-prefill stalls show up naked. We measured **1–8 concurrent requests** across three generations (neither `llama.cpp`, `SGLang`, nor >8 requests was measured here).
+llama.cpp and Ollama are made for one person's machine; stock vLLM is made for servers. Between them sit the studio, the small company and the handful of coding agents: a few requests at a time, cards that are never full, and small costs that a big batch would hide. This repo works on that gap. Everything here was measured at 1 to 8 requests; up to about 128 we expect the same gaps, smaller, and have not measured them.
 
 | Tier | Typical stack | Designed for | Scope &amp; defaults |
 |---|---|---|---|
@@ -36,11 +36,11 @@ Glimmer reads all 30B dense weights for every token while Qwen4-35B-A3B activate
 |---|---|---|---|
 | **Decode step (8 reqs)**<br>*(3.2K ctx, 12&#8209;19)* | 29.2&nbsp;ms<br>*(first TP2 setup)* | **18.5&nbsp;ms** *(live kernels)*<br>18.0&nbsp;ms *(64K head, v1–v3)* | • Sized DFlash block, no-wait plans<br>• Fused block end, 8-bit PCIe exchange<br>• Top-64 head, custom drafter attention |
 | **Small agent turn TTFT**<br>*(16K / 64K / 160K, 1 req)* | v1.1 entrance:<br>239 / 345 / —&nbsp;ms | **+45 tok:** 40&nbsp;/&nbsp;51&nbsp;/&nbsp;76&nbsp;ms<br>**+134 tok:** 87&nbsp;/&nbsp;103&nbsp;/&nbsp;140&nbsp;ms | • Exact last-equal-token prefix hits<br>• Host hash, token &amp; template memo<br>• Prefill CUDA graphs (21 sizes) |
-| **Short turns beside<br>48K cold read** | mix_load *(v1.1, 4 turns)*:<br>11.5–16.0&nbsp;s *(med 13.7&nbsp;s)*<br>stall *(v3)*: 1.23&nbsp;s med | mix_load *(v2–v4)*: **0.52&nbsp;s med**<br>stall *(v4)*: **0.38–0.40&nbsp;s med**<br>*(p90 0.61–0.64&nbsp;s, max 0.93&nbsp;s)* | • 2,048-tok mixed &amp; lone chunking<br>• 3 decode rounds + 50 ms late pick |
-| **GPU KV pool**<br>*(262K max context)* | 562,153&nbsp;tokens<br>*(35B v2.3: = 2.1 contexts)* | **1,935,149&nbsp;tokens**<br>*(= 7.38 contexts of 262K)* | • FP8 KV on 13 global layers<br>• Trimmed decode graphs (11–14) |
-| **Cold long prefill** | **13&nbsp;s at 131K** *(35B MoE)* | 38.7&nbsp;s at 105K, 59.0&nbsp;s at 149K<br>*(2.5–3.0K tok/s; 128K ~49–51&nbsp;s)* | 35B almost 4× faster<br>*(all 30B vs ~3B active)* |
+| **Short turns beside<br>48K cold read**<br>*(two tests, medians)* | v1.1: 11.5–16.0&nbsp;s *(4 turns)*<br>v3: 1.23&nbsp;s | v2: **0.52&nbsp;s**<br>v4: **0.38–0.40&nbsp;s** | • 2,048-tok mixed &amp; lone chunking<br>• 3 decode rounds + 50 ms late pick |
+| **GPU KV pool**<br>*(262K max context)* | 562,153&nbsp;tokens<br>*(35B: 2.1&nbsp;×&nbsp;262K)* | **1,935,149&nbsp;tokens**<br>*(7.4&nbsp;×&nbsp;262K)* | • FP8 KV on 13 global layers<br>• Trimmed decode graphs (11–14) |
+| **Cold long prefill** | **13&nbsp;s** at 131K<br>*(35B MoE)* | 38.7&nbsp;s at 105K<br>59.0&nbsp;s at 149K | 35B almost 4× faster<br>*(all 30B vs ~3B active)* |
 | **typev2 decode (1 req)**<br>*(num / code / prose)* | 35B v2 *(12&#8209;11)*:<br>649&nbsp;/&nbsp;**534**&nbsp;/&nbsp;**257** | **982**&nbsp;/&nbsp;458&nbsp;/&nbsp;109&nbsp;tok/s | Glimmer peaks on numeric;<br>35B MoE leads prose &amp; mixed |
-| **20 bug-fix tasks**<br>*(pre&#8209;v1, 1 run/task)* | 17 / 20 *(35B:<br>889 calls, 917,612 out)* | **17 / 20 solved**<br>*(717 calls, 425,087 out)* | Tied; ~1/3 fewer tok ex one<br>shared-fail task *(386K vs 571K)* |
+| **20 bug-fix tasks**<br>*(pre&#8209;v1, 1 run/task)* | 17 / 20 *(35B:<br>889 calls, 917,612 out)* | **17 / 20 solved**<br>*(717 calls, 425,087 out)* | Tied. Without one task both failed:<br>386K against 571K tokens |
 
 ![Muse Glimmer 1.5 30B small agent turns (+40 tokens): 512-token prefix grid vs exact prefix hits, median TTFT in ms](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/glimmer_15_30b_small_turn_ttft_20261219.svg)
 
@@ -87,8 +87,8 @@ Five bottlenecks repeated across every model generation we served at 1–8 paral
 1. **Tiny-M kernels &amp; CUDA graph buckets** (`M = 1–32`): custom small-M GEMM/Marlin plans, fused block ends, no-wait attention planning, and draft counts sized to the 16- and 32-row step-time plateaus.
 2. **PCIe without NVLink**: GeForce P2P over a PCIe switch (~26 GB/s/dir), FlashInfer PCIe IPC all-reduce/all-gather, copy-engine overlap on split prefill steps, and 8-bit partial-sum packing.
 3. **Adaptive speculative decoding**: at 1–8 streams, speculative decoding produces 1.6 to 8.7 tokens per step depending on text predictability, stepping draft counts up for code/tool calls and down for harder prose.
-4. **Small-increment multi-turn startup**: exact last-equal-token prefix hits, host hash/token/template memoization, and dense prefill CUDA graphs turn 199–402 ms entrance turns on 16K and 64K contexts into 40–103 ms (40 / 51 / 76 ms for +45 tokens across 15K–155K contexts).
-5. **Anti-stall scheduling &amp; tiered cache eviction**: 2,048-token mixed &amp; lone chunking with 50 ms late step selection cut short-turn stalls beside a 48K cold read from 11.5–16.0 s (4 turns, med 13.7 s) to 0.52 s (`mix_load`), and from 1.23 s to 0.38–0.40 s (`stall`); earlier-turn sliding-window eviction stops idle 75K conversations from being flushed at 20% KV usage.
+4. **Small-increment multi-turn startup**: exact last-equal-token prefix hits, host hash/token/template memoization, and dense prefill CUDA graphs turn 199–402 ms entrance turns on 16K and 64K contexts into 40–103 ms (40 / 51 / 76 ms for +45 tokens across 15K–150K contexts).
+5. **Anti-stall scheduling &amp; tiered cache eviction**: 2,048-token mixed &amp; lone chunking with 50 ms late step selection cut short-turn stalls beside a 48K cold read from 11.5–16.0 s (4 turns) to 0.52 s median in the first test, and from 1.23 s to 0.38–0.40 s median in the second; earlier-turn sliding-window eviction stops idle 75K conversations from being flushed at 20% KV usage.
 
 Full cross-model design write-up: [`agent-workload/README.md`](agent-workload/README.md) · PCIe P2P setup: [`hardware/pcie-p2p.md`](hardware/pcie-p2p.md)
 

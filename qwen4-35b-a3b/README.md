@@ -48,7 +48,7 @@ v2.1 = v2 + patches 44–46 ([cards](vllm/pr71659-23ead69/README.md#cards-v21-pa
 
 The 1-request interval includes zero; decode step 8.110 → 8.068 ms (−0.5%; −0.8 to −0.2), aggregate at 4 requests 676.8 → 689.8 tok/s (+1.9%, one pass each), 0 errors in 81 requests in each pass ([results](results/README.md#v21-against-v2-2026-12-12-one-session)).
 
-v2.2 (2026-12-12 10:20 to 2026-12-13 00:27) = v2.1 + patches 47–48, two engine-exit fixes ([cards](vllm/pr71659-23ead69/README.md#cards-v22-patches-4748-in-production-since-2026-12-12)); they act only where v2.1 ended the engine. v2.3 (production 2026-12-13 00:28 to 12-19 13:33), = v2.2 + patch 49 ([card](vllm/pr71659-23ead69/README.md#cards-v23-patch-49-in-production-since-2026-12-13)): a request that computes its prompt holds about its prompt's KV blocks plus a fixed number instead of about twice its prompt's blocks. Neither was timed.
+v2.2 (2026-12-12 10:20 to 2026-12-13 00:27) = v2.1 + patches 47–48, two engine-exit fixes ([cards](vllm/pr71659-23ead69/README.md#cards-v22-patches-4748-in-production-since-2026-12-12)); they act only where v2.1 ended the engine. v2.3 (production 2026-12-13 00:28 to 12-19 13:33) = v2.2 + patch 49 ([card](vllm/pr71659-23ead69/README.md#cards-v23-patch-49-in-production-since-2026-12-13)): a request that computes its prompt holds about its prompt's KV blocks plus a fixed number instead of about twice its prompt's blocks. Neither was timed.
 
 ### v2 against v1 (2026-12-11, one window)
 

@@ -15,7 +15,7 @@ vLLM's own `get_batch_defaults` (`vllm/engine/arg_utils.py`, PR #71659 head) set
 | Bottleneck | High-batch reasoning<br>*(vLLM defaults: 256–1,024)* | Measured at 1–8 reqs<br>*(2× RTX 3090, PCIe)* | What solved it across our stacks |
 |---|---|---|---|
 | **1. Tiny-M kernels &amp; launches** | Large GEMMs should saturate SMs | M = 1–32 exposes launch &amp; sync overhead | Custom small-M GEMM / Marlin plans, fused block ends, no-wait attention plans, CUDA graph buckets |
-| **2. Interconnect** | NVLink / large compute hides exchange | 104–139 PCIe all-reduces/step naked *(104 Glimmer, 139 27B)* | GeForce PCIe P2P (~26 GB/s/dir), IPC all-reduce/all-gather, copy-engine DBO, 8-bit partial-sum packing |
+| **2. Interconnect** | NVLink / large compute hides exchange | 104–139 PCIe all-reduces/step, exposed *(104 Glimmer, 139 27B)* | GeForce PCIe P2P (~26 GB/s/dir), IPC all-reduce/all-gather, copy-engine DBO, 8-bit partial-sum packing |
 | **3. Speculative decoding** | Less helpful once steps are compute-bound | 1.6 to 8.7 tokens a step, by text | Adaptive draft counts sized to 16/32-row plateaus &amp; live text acceptance; full draft vocab when OOV hurts |
 | **4. Multi-turn startup** | Amortized across deeper queues | 53–217 ms host work before step 1 &amp; grid re-read | Exact last-equal-token prefix hits, host hash/token/template memo, dense prefill CUDA graphs |
 | **5. Mixed-load stalls &amp; KV eviction** | Deep batches absorb variance | Short turns waited 11.5–16.0 s beside 48K cold read; LRU flushed idle chats | 2,048-tok mixed + lone chunking, decode interleaving, 50 ms late step pick, earlier-turn SWA eviction |
@@ -46,7 +46,7 @@ vLLM's own `get_batch_defaults` (`vllm/engine/arg_utils.py`, PR #71659 head) set
 Agent loops commonly send 16K–160K of cached conversation history plus only 30–200 new tokens (a tool result or short follow-up). Two hidden costs dominate:
 
 - **Prefix-grid rounding:** a 512- or 1,600-token prefix block forces the engine to recompute half a block on average every turn. Fine 64-token hits (`E031` on 27B: p50 TTFT 796 → 230 ms) and exact last-equal-token hits (`VLLM_MEOW_SWA_PARTIAL=1` on Glimmer: −55% to −73% direct TTFT across 1–8 parallel agents) eliminate tail recomputation.
-- **Host-side re-work:** Jinja template rendering, re-tokenizing long prompts, and recomputing block hashes measured **53 to 217 ms** before GPU step 1 on Glimmer v1.1 entrance (16K and 64K contexts). Memoizing unchanged conversation segments, block hashes, and packed token IDs (`tokmemo,hostmemo`) plus 21 prefill CUDA graph sizes cut 199–402 ms entrance turns on 16K and 64K contexts to 40–103 ms (**40 / 51 / 76 ms** for +45 tokens across 15K–155K contexts on v4).
+- **Host-side re-work:** Jinja template rendering, re-tokenizing long prompts, and recomputing block hashes measured **53 to 217 ms** before GPU step 1 on Glimmer v1.1 entrance (16K and 64K contexts). Memoizing unchanged conversation segments, block hashes, and packed token IDs (`tokmemo,hostmemo`) plus 21 prefill CUDA graph sizes cut 199–402 ms entrance turns on 16K and 64K contexts to 40–103 ms (**40 / 51 / 76 ms** for +45 tokens across 15K–150K contexts on v4).
 
 ## 5. Anti-stall mixed scheduling &amp; tiered cache eviction
 
