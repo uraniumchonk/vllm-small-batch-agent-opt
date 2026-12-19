@@ -12,8 +12,12 @@ sets before it stay here with their numbers.
   quantizations or parallel sizes are untested and we do not support them. Porting to
   them is your own work: the port route below gives the method and the constants to
   re-derive.
-- Our servers run at most 8 requests at once (the 27B 4), and the numbers here are for that range. For
-  a server with dozens of users at once, start from upstream vLLM.
+- Our servers run at most 8 requests at once (the 27B 4), and the numbers here are for that range.
+  vLLM's own defaults are 1,024 sequences at once on cards with 70 GiB or more (the A100 excepted)
+  and 256 on others (`get_batch_defaults` in `vllm/engine/arg_utils.py`, PR #71659 head). With 9 to
+  about 128 requests at once (a studio, a small company) the cards should not be full either, so we
+  expect the same gaps there, smaller as the batch grows. We have measured nothing above 8: measure
+  before you port.
 - Patches are kept per model, per engine, per engine version. A patch is a `git diff`
   against the untouched files of an upstream release tag.
 
@@ -32,9 +36,9 @@ What the Muse Glimmer 1.5 set did on our rig (2026-12-19; details in
 context 20.5 / 25.4 / 29.2 ms on the first two-card set-up (the 35B set and patches 01 to 04) →
 15.4 / 18.4 / 18.5 ms with the kernels production runs. Support for the model is
 patch 01 itself; no number without patches was taken. First token of short turns while a 48K-token
-prompt is read, median: 14.5 s with vLLM's scheduling → 0.52 s (patches 19 and 21). First token of a
-turn with 44 or 45 new tokens, one request, through our gateway: 40 / 51 / 76 ms at 16K / 64K / 160K
-tokens of context (median of 8). KV pool 1,935,149 tokens at a 262,144-token context limit. On the
+prompt is read: 11.5 to 16.0 s with vLLM's scheduling (4 turns) → 0.52 s median, 0.77 s at most
+(13 turns; patches 19 and 21). First token of a turn with 44 or 45 new tokens, one request, through
+our gateway: 40 / 51 / 76 ms at about 15K / 60K / 149K tokens of context (median of 8). KV pool 1,935,149 tokens at a 262,144-token context limit. On the
 six-type suite at one request it was faster than the 35B on numeric text (981.7 against 649.4 tok/s)
 and slower on the other five (prose 109.2 against 257.0); those runs are eight days apart.
 

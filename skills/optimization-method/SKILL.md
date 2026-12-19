@@ -142,8 +142,8 @@ Loop back from step 2 or 3 with the next largest item. Our order of gains is the
   - **Bring the old set along first.** The new model ran on the same engine base, so the 49 patches of
     the 35B applied as they were; what did not fit the model stayed switched off.
   - **Order: correct, then kernels, then the scheduler.** The kernels took a step at eight requests from
-    29.2 to 18.5 ms. For agents the scheduler gave more: the median first token of a short turn beside
-    a long prompt went from 14.5 to 0.52 s.
+    29.2 to 18.5 ms. For agents the scheduler gave more: the first token of a short turn beside a
+    long prompt came after 11.5 to 16.0 s before and 0.52 s (median) after.
   - **Send what your users send together, together.** Every single-request check passed while 5 of 10
     pairs that met in one step read stale blocks. The probe that found it sends two requests with one
     long beginning and asks for a number from the part computed last.

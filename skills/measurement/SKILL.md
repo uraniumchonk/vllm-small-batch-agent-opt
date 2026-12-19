@@ -98,8 +98,10 @@ and maximum with n, never the mean alone.
   pictures or a video is read. Write down the heavy request's own first token as well: it pays for the
   others.
 - **A replay of recorded calls** with their pauses, eight conversations at once, split by new tokens (below
-  1K, 1K to 5K, above 5K). Two runs of one setting gave 0.85 and 0.75 s
-  as the median of the small class: repeat before you call a winner.
+  1K, 1K to 5K, above 5K). Two runs of one setting gave 0.83 and 0.72 s as the
+  median of the small class and 7.7 and 11.0 s as that of the large one: repeat before you call a winner.
+  With an even n take the mean of the two middle values: with n = 4 the upper one alone read 14.5 s
+  where the median is 13.7.
 - **An idle conversation** that comes back after many turns of others: how many of its tokens are still
   cached.
 

@@ -39,7 +39,8 @@ CUDA_HOME=<CUDA toolkit root> TORCH=<site-packages/torch> ./build.sh
 
 Every switch is an environment variable of the vLLM server and off when unset, unless the table says
 otherwise. "Since" is the first of our five versions of 2026-12-19 that ran the patch: v1 13:33, v1.1 14:36,
-v2 17:07, v3 18:51, v4 20:11. The letters name the cards below.
+v2 17:07, v3 18:51, v4 20:11. The letters name the cards below. Written by: Claude, except patches 16
+and 17 (Codex) and the model file in 01 (vLLM PR #75696 by ruanslv; our changes to it by Claude).
 
 | Patch | Switch | In production | Since | Card |
 |---|---|---|---|---|
@@ -248,11 +249,13 @@ others are around, first the one that has waited longest for its size (21);
 
 First token of a short turn while a 48K prompt is read, ms:
 
-| Setting | Median | p90 | Max | The long prompt |
-|---|---:|---:|---:|---:|
-| off | 14,496 | 15,995 | 15,995 | 16.7 s |
-| chunk 2,048, 3 rounds | 523 | 747 | 772 | 18.7 s |
-| chunk 1,024, 3 rounds | 289 | 454 | 458 | 21.9 s |
+| Setting | Turns | Median | p90 | Max | The long prompt |
+|---|---:|---:|---:|---:|---:|
+| off | 4 | 13,744 | 15,995 | 15,995 | 16.7 s |
+| chunk 2,048, 3 rounds | 13 | 523 | 747 | 772 | 18.7 s |
+| chunk 1,024, 3 rounds | 15 | 289 | 454 | 458 | 21.9 s |
+
+With the switch off only four turns fitted beside the prompt; they waited 11.5, 13.0, 14.5 and 16.0 s.
 
 - **27**: two steps are in flight, so a request that arrives beside a prompt that was alone waited for
   two steps of 1.2 s. `VLLM_MEOW_MIX_ALONE=1` reads a lone prompt in short steps too, and
@@ -261,8 +264,9 @@ First token of a short turn while a 48K prompt is read, ms:
   2,620 / 3,369 ms before, 382 / 636 / 921 after. The long prompt's own first token: 15.3 to 16.0 s.
 - **23**: prompts with pictures could wait for each other for ever under patch 19. Apply both.
 - **28**: the step clock of 27 starts with usable times for pictures and videos.
-- The price: a prompt of more than 5,000 new tokens waits longer when others are busy, 11.0 s against
-  5.8 s at the median in a replay of eight agents. All of their calls together took 8% less time.
+- The price: a prompt of more than 5,000 new tokens waits longer when others are busy, 7.7 and 11.0 s
+  in two runs against 5.8 s at the median in a replay of eight agents. All of their calls together
+  took 8% less time.
 
 ### H. Host work of a long conversation's next turn (17, 26)
 

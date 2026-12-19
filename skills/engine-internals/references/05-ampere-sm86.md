@@ -51,7 +51,7 @@ request.
   tokens is nearly free in the large GEMMs.
 - Per matrix on 0.33 (E022): 503–756 GB/s at one request (M=8); at four requests (M=32)
   each call takes 47–76% longer and reaches 37.0–53.9 TFLOPS. Table:
-  [step-anatomy.md](../../../qwen3.8-27b/results/step-anatomy.md#all-reduce-and-marlin-e022).
+  [step-anatomy.md](../../../qwen3.8-27b/results/step-anatomy.md#all-reduce-and-marlin-e022-2026-11-04).
 - Estimate, not measured: the datasheet FP16/BF16 tensor rate with FP32 accumulate is
   71 TFLOPS at 1,695 MHz, 65.3 TFLOPS at the 1,560 MHz we see under load, so M=32 Marlin
   calls run at 57–83% of that.
