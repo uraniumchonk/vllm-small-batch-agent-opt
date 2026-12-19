@@ -1,0 +1,337 @@
+From af9da3efd7fccc8ae0d863d83674b8052b20818a Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-16: stream Muse tool names and schema-safe argument
+ chunks
+
+The tool's name is sent first, then its arguments in pieces, in place of the whole call at its end.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-16.
+---
+ vllm/parser/muse.py | 234 ++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 206 insertions(+), 28 deletions(-)
+
+diff --git a/vllm/parser/muse.py b/vllm/parser/muse.py
+index b94e9abf7..700024877 100644
+--- a/vllm/parser/muse.py
++++ b/vllm/parser/muse.py
+@@ -22,7 +22,7 @@ from __future__ import annotations
+ 
+ import functools
+ import json
+-from collections.abc import Iterable, Sequence
++from collections.abc import Callable, Iterable, Sequence
+ from typing import TYPE_CHECKING
+ 
+ import regex as re
+@@ -36,7 +36,11 @@ from vllm.parser.engine.parser_engine_config import (
+     Transition,
+ )
+ from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
+-from vllm.tool_parsers.schema_types import ParameterTypesCache, convert_value
++from vllm.tool_parsers.schema_types import (
++    ParameterTypes,
++    ParameterTypesCache,
++    convert_value,
++)
+ from vllm.tool_parsers.utils import find_tool_name, get_function_tools
+ from vllm.v1.token_buffer import rfind_tokens
+ 
+@@ -51,15 +55,16 @@ EOT = "<|eot|>"
+ 
+ _RECIPIENT_RE = re.compile(r"to=([A-Za-z0-9_.\-]+)\s*$")
+ _HEADER_TAIL_RE = re.compile(r"(?:t|to|to=[A-Za-z0-9_.\-]{0,256})$")
+-_INVOKE_RE = re.compile(
+-    r'<atem:invoke\b[^<>]*?\bname="([^"]+)"[^<>]*>(.*?)</atem:invoke>', re.DOTALL
+-)
++_INVOKE_OPEN = re.compile(r'<atem:invoke\b[^<>]*?\bname="([^"]+)"[^<>]*>')
++_PARAM_OPEN = re.compile(r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*?>')
++_INVOKE_END = "</atem:invoke>"
++_PARAM_END = "</atem:parameter>"
++_STREAM_BLOCK = 64
++_INVOKE_RE = re.compile(_INVOKE_OPEN.pattern + r"(.*?)" + _INVOKE_END, re.DOTALL)
+ _PARAMETER_RE = re.compile(
+-    # meow: the model sometimes leaves the last parameter open; it then ends with its invoke.
+-    r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)(?:</atem:parameter>|\n?\Z)',
+-    re.DOTALL,
++    # A missing final parameter close consumes the invoke's separator newline.
++    _PARAM_OPEN.pattern + r"(.*?)(?:" + _PARAM_END + r"|\n?\Z)", re.DOTALL
+ )
+-_INVOKE_END = "</atem:invoke>"
+ _BODY_STATES = frozenset({ParserState.CONTENT, ParserState.REASONING})
+ _MAX_HEADER_TOKENS = 64
+ 
+@@ -83,6 +88,100 @@ def _decode_value(raw: str) -> object:
+         return raw
+ 
+ 
++def _tag_tail(data: str, pos: int) -> str:
++    # Keep the space before name= too (a word boundary in the full tag).
++    start = data.rfind("<", pos)
++    return data[start:] if start >= 0 and ">" not in data[start:] else ""
++
++
++class _ArgumentStream:
++    """Keep short fields together and stream long, unambiguous string values.
++
++    Buffered keys follow dict ordering and last-value semantics. A repeated
++    key after emission cannot replace its earlier bytes. Emit it again for
++    last-value readers. Leave truncated calls unclosed.
++    """
++
++    def __init__(
++        self,
++        types: ParameterTypes,
++        fix_types: Callable[[str], str],
++    ) -> None:
++        self.properties, self.extra = types
++        self.fix_types = fix_types
++        self.tail = ""
++        self.key: str | None = None
++        self.allowed: set[str] | None = None
++        self.value: list[str] = []
++        self.fields: dict[str, object] = {}
++        self.started = False
++        self.in_string = False
++
++    def _flush_fields(self) -> str:
++        if not self.fields:
++            return ""
++        encoded = self.fix_types(json.dumps(self.fields, ensure_ascii=False))
++        self.fields.clear()
++        prefix = ", " if self.started else "{"
++        self.started = True
++        return prefix + encoded[1:-1]
++
++    def feed(self, text: str, final: bool = False) -> str:
++        data = self.tail + text
++        self.tail = ""
++        out: list[str] = []
++        pos = 0
++        while pos < len(data) or (final and self.key is not None):
++            if self.key is None:
++                m = _PARAM_OPEN.search(data, pos)
++                if m is None:
++                    self.tail = _tag_tail(data, pos)
++                    break
++                self.key = m.group(1)
++                self.allowed = self.properties.get(self.key, self.extra)
++                pos = m.end()
++
++            end = data.find(_PARAM_END, pos)
++            if end < 0 and not final:
++                # Coalesce tiny deltas, keeping room for a split closing tag.
++                if len(data) - pos < _STREAM_BLOCK + len(_PARAM_END):
++                    self.tail = data[pos:]
++                    break
++                cut = len(data) - len(_PARAM_END)
++                self.tail = data[cut:]
++                if self.allowed == {"string"} and self.key not in self.fields:
++                    if not self.in_string:
++                        self.fields[self.key] = ""
++                        out.append(self._flush_fields()[:-1])
++                        self.in_string = True
++                    out.append(json.dumps(data[pos:cut], ensure_ascii=False)[1:-1])
++                else:
++                    self.value.append(data[pos:cut])
++                break
++
++            if end < 0:
++                raw = data[pos:].removesuffix("\n")
++                pos = len(data)
++            else:
++                raw = data[pos:end]
++                pos = end + len(_PARAM_END)
++            if self.in_string:
++                out.append(json.dumps(raw, ensure_ascii=False)[1:])
++                self.in_string = False
++            else:
++                self.value.append(raw)
++                self.fields[self.key] = convert_value(
++                    "".join(self.value), self.allowed, _decode_value
++                )
++                self.value.clear()
++            self.key = None
++
++        if final:
++            out.append(self._flush_fields())
++            out.append("}" if self.started else "{}")
++        return "".join(out)
++
++
+ @functools.cache
+ def muse_config() -> ParserEngineConfig:
+     routes = {
+@@ -127,18 +226,32 @@ class MuseStreamingParserEngine(StreamingParserEngine):
+         self._header_tail = ""
+         self._header_tail_token_count = 0
+         self._tool_body = ""
+-        self._tool_body_pos = 0
++        self._in_invoke = False
+         self._routed_header = False
++        self.stream_invokes = False
++        self.forward_tools = False
++        self._saw_tool = False
++        self._pending_start = False
+ 
+     def finish(self) -> list[SemanticEvent]:
+         events = self._process_scanner_items(self._scanner.flush_pending())
+         events.extend(self._process_lex_tokens(self._lexer.flush()))
+         events.extend(self._flush_header_tail())
+         events.extend(self._flush_unframed_text())
++        if self._pending_start and self.state is ParserState.MESSAGE_HEADER:
++            # The tool pass takes over after the first tool header. A batch
++            # can end partway through the next header. Hand that over too.
++            events.append(
++                SemanticEvent(
++                    EventType.TEXT_CHUNK,
++                    START + self._message_header_buffer,
++                    self.tool_index,
++                )
++            )
+         self._message_header_buffer = ""
+         self._message_header_token_count = 0
+         self._tool_body = ""
+-        self._tool_body_pos = 0
++        self._in_invoke = False
+         self._record_reasoning_tokens(events)
+         return events
+ 
+@@ -146,9 +259,14 @@ class MuseStreamingParserEngine(StreamingParserEngine):
+         self, terminal: str, value: str, token_count: int = 0
+     ) -> list[SemanticEvent]:
+         events: list[SemanticEvent] = []
++        if terminal == "START" and self._saw_tool:
++            self._pending_start = True
+         if terminal == "MSG":
+             self._routed_header = True
+             terminal, recipient = _route_header(self._take_header(events))
++            self._pending_start = False
++            if terminal == "TOOL_HEADER" and self.forward_tools:
++                self._saw_tool = True
+             # The tool pass routes the forwarded header again.
+             if recipient is not None:
+                 value = f"to={recipient}{value}"
+@@ -160,7 +278,7 @@ class MuseStreamingParserEngine(StreamingParserEngine):
+             and (ParserState.TOOL_PREAMBLE, terminal) in self.config.transitions
+         ):
+             self._tool_body = ""
+-            self._tool_body_pos = 0
++            self._in_invoke = False
+         events.extend(super()._on_terminal(terminal, value, token_count))
+         return events
+ 
+@@ -216,28 +334,69 @@ class MuseStreamingParserEngine(StreamingParserEngine):
+         return super()._emit_for_state(tail, token_count)
+ 
+     def _feed_tool_body(self, text: str) -> list[SemanticEvent]:
+-        searched = len(self._tool_body)
+-        self._tool_body += text
++        data = self._tool_body + text
++        self._tool_body = ""
+         events: list[SemanticEvent] = []
+-        if self._tool_body.find(_INVOKE_END, max(searched - len(_INVOKE_END), 0)) < 0:
+-            return events
+-        for match in _INVOKE_RE.finditer(self._tool_body, self._tool_body_pos):
+-            self._tool_body_pos = match.end()
+-            self.tool_index += 1
+-            events.extend(
+-                SemanticEvent(event_type, value=event_value, tool_index=self.tool_index)
+-                for event_type, event_value in (
+-                    (EventType.TOOL_CALL_START, ""),
+-                    (EventType.TOOL_NAME, match.group(1)),
+-                    (EventType.ARG_VALUE_CHUNK, match.group(0)),
+-                    (EventType.TOOL_CALL_END, ""),
++        pos = 0
++        while pos < len(data):
++            if not self._in_invoke:
++                pattern = _INVOKE_OPEN if self.stream_invokes else _INVOKE_RE
++                if not self.stream_invokes and _INVOKE_END not in data[pos:]:
++                    self._tool_body = data[pos:]
++                    break
++                m = pattern.search(data, pos)
++                if m is None:
++                    if self.stream_invokes:
++                        # A new recipient can follow a call without EOM.
++                        self._tool_body = _tag_tail(data, pos)
++                        if not self._tool_body:
++                            tail = _HEADER_TAIL_RE.search(data, pos)
++                            self._tool_body = tail.group() if tail else ""
++                    else:
++                        self._tool_body = data[pos:]
++                    break
++                self.tool_index += 1
++                idx = self.tool_index
++                events.extend(
++                    (
++                        SemanticEvent(EventType.TOOL_CALL_START, "", idx),
++                        SemanticEvent(EventType.TOOL_NAME, m.group(1), idx),
++                        SemanticEvent(EventType.ARG_VALUE_CHUNK, m.group(), idx),
++                    )
+                 )
+-            )
++                pos = m.end()
++                if not self.stream_invokes:
++                    events.append(SemanticEvent(EventType.TOOL_CALL_END, "", idx))
++                    continue
++                self._in_invoke = True
++
++            end = data.find(_INVOKE_END, pos)
++            if end < 0:
++                cut = data.rfind("<", max(pos, len(data) - len(_INVOKE_END) + 1))
++                if cut >= pos and _INVOKE_END.startswith(data[cut:]):
++                    self._tool_body = data[cut:]
++                    end = cut
++                else:
++                    end = len(data)
++                self._in_invoke = True
++            else:
++                self._in_invoke = False
++            if end > pos:
++                events.append(
++                    SemanticEvent(
++                        EventType.ARG_VALUE_CHUNK, data[pos:end], self.tool_index
++                    )
++                )
++            if self._in_invoke:
++                break
++            events.append(SemanticEvent(EventType.TOOL_CALL_END, "", self.tool_index))
++            pos = end + len(_INVOKE_END)
+         return events
+ 
+ 
+ class MuseParser(ParserEngine):
+     _streaming_engine_cls = MuseStreamingParserEngine
++    _engine: MuseStreamingParserEngine
+ 
+     def __init__(
+         self,
+@@ -340,8 +499,27 @@ class MuseParser(ParserEngine):
+                 count += 1
+         return count
+ 
++    def initialize_streaming(self, initial_state: ParserState | None = None) -> None:
++        super().initialize_streaming(initial_state)
++        self._engine.forward_tools = self.skip_tool_parsing
++        self._engine.stream_invokes = not self.skip_tool_parsing and bool(self._tools)
++
+     def _handle_tool_name(self, event: SemanticEvent) -> None:
+-        self._tool_slots[event.tool_index].name += self._registered_name(event.value)
++        name = self._registered_name(event.value)
++        self._tool_slots[event.tool_index].name += name
++        if self._engine.stream_invokes:
++            types = self._parameter_types.for_tools(self._tools).get(name, ({}, None))
++            self._arguments = _ArgumentStream(
++                types, lambda obj: self._fix_arg_types(obj, name)
++            )
++
++    def _compute_arg_delta(self, idx: int, raw_delta: str) -> str | None:
++        return self._arguments.feed(raw_delta) or None
++
++    def _flush_arg_converter(self, idx: int) -> str | None:
++        if self._engine.stream_invokes:
++            return self._arguments.feed("", final=True)
++        return super()._flush_arg_converter(idx)
+ 
+     def _registered_name(self, name: str) -> str:
+         """Map `NAME.<suffix>` back to a registered bare `NAME`.

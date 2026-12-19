@@ -1,0 +1,145 @@
+From df06a3c8efb7af1b72624f672465dd53391d59cd Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-25: prompt steps in whole launches of 64 rows
+
+With others around, the answers' tokens count in the chunk of a step (2,080 rows took 627 ms, 2,048 took 592),
+and a prompt's last few tokens get no step of their own. VLLM_MEOW_DBO_ALIGN=64 splits a step at a multiple
+of 64.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-25.
+---
+ vllm/v1/core/sched/scheduler.py    | 19 ++++++++++++-------
+ vllm/v1/worker/gpu/ubatch_utils.py |  9 +++++++++
+ vllm/v1/worker/ubatch_utils.py     | 19 ++++++++++++++++++-
+ 3 files changed, 39 insertions(+), 8 deletions(-)
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index d8245f007..7efb7a9d1 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -971,9 +971,10 @@ class Scheduler(SchedulerInterface):
+         A step takes as long as it has tokens, and every request in it waits for
+         its end; a running prompt that takes the whole budget also keeps new
+         requests out until it is done. So with others around:
+-        - all prompts together compute n tokens a step, first the one that has waited
+-          longest for its size: a short one soon, and a long one is not passed over
+-          for ever;
++        - all prompts together compute n tokens a step, less those of the answers in
++          it (32 rows more than n cost a launch of every matrix product), first the
++          one that has waited longest for its size: a short one soon, and a long one
++          is not passed over for ever;
+         - VLLM_MEOW_MIX_ROUNDS steps without them follow, while answers are written;
+         - requests that wait for admission get a step before they go on.
+         A prompt that is alone has the whole budget.
+@@ -988,10 +989,9 @@ class Scheduler(SchedulerInterface):
+             self._meow_mix_left = None
+             self._meow_mix_long_steps = self._meow_mix_rounds_left = 0
+             return None
+-        self._meow_mix_left = chunk
+         now = time.time()
+         prompts = []
+-        answering = False
++        answer_tokens = 0
+         for request in self.running:
+             remaining = (
+                 request.num_tokens_with_spec
+@@ -1002,10 +1002,13 @@ class Scheduler(SchedulerInterface):
+                 waited = (now - request.arrival_time) / remaining
+                 prompts.append((waited, remaining, request.request_id))
+             elif remaining > 0:
+-                answering = True
++                answer_tokens += remaining
++        answer_tokens = min(answer_tokens, chunk // 2)
++        self._meow_mix_left = chunk - answer_tokens
+         if not prompts:
+             self._meow_mix_long_steps = self._meow_mix_rounds_left = 0
+             return None
++        answering = answer_tokens > 0
+         can_admit = self._meow_mix_can_admit()
+         if answering and self._meow_mix_rounds_left > 0:
+             self._meow_mix_rounds_left -= 1
+@@ -1024,10 +1027,12 @@ class Scheduler(SchedulerInterface):
+             shares = {}
+             for _, remaining, request_id in prompts:
+                 share = min(remaining, self._meow_mix_left)
++                if share and remaining - share <= answer_tokens:
++                    share = remaining  # no step of its own for a few last tokens
+                 if share and self._meow_waits_for_picture_room(request_id):
+                     share = 0
+                 shares[request_id] = share
+-                self._meow_mix_left -= share
++                self._meow_mix_left = max(0, self._meow_mix_left - share)
+             self._meow_mix_stuck = True  # until one of them is scheduled
+             return shares
+         return {request_id: 0 for _, _, request_id in prompts}
+diff --git a/vllm/v1/worker/gpu/ubatch_utils.py b/vllm/v1/worker/gpu/ubatch_utils.py
+index ff95dbd5d..55870fde0 100644
+--- a/vllm/v1/worker/gpu/ubatch_utils.py
++++ b/vllm/v1/worker/gpu/ubatch_utils.py
+@@ -49,6 +49,9 @@ logger = init_logger(__name__)
+ 
+ # How long a step may go on after one of its microbatches failed.
+ HUNG_STEP_SECONDS = 15.0
++# E112 (VLLM_MEOW_DBO_ALIGN, default 0 = off): a prompt step is split at a multiple
++# of this many tokens.
++_MEOW_SPLIT_ALIGN = int(os.environ.get("VLLM_MEOW_DBO_ALIGN", "0") or 0)
+ 
+ 
+ def _end_hung_worker() -> None:
+@@ -91,6 +94,12 @@ def create_ubatch_slices(
+         reqs_per_ubatch = num_tokens // (uniform_token_count * num_ubatches)
+         if reqs_per_ubatch > 0:
+             split_point = reqs_per_ubatch * uniform_token_count
++    elif num_ubatches == 2 and _MEOW_SPLIT_ALIGN > 1:
++        # E112: the first half in whole launches of the 4-bit products; rows beyond
++        # a multiple of 64 cost a launch of their own for every matrix.
++        half = input_batch.num_tokens_after_padding // 2
++        half = (half + _MEOW_SPLIT_ALIGN // 2) // _MEOW_SPLIT_ALIGN * _MEOW_SPLIT_ALIGN
++        split_point = half or None
+     _, ubatch_slices = maybe_create_ubatch_slices(
+         True,
+         input_batch.num_scheduled_tokens,
+diff --git a/vllm/v1/worker/ubatch_utils.py b/vllm/v1/worker/ubatch_utils.py
+index 307e4f85e..23c0789ce 100644
+--- a/vllm/v1/worker/ubatch_utils.py
++++ b/vllm/v1/worker/ubatch_utils.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import json
++import os
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from typing import TypeAlias
+@@ -136,6 +138,21 @@ def get_num_ubatches(parallel_config: ParallelConfig) -> int:
+     return parallel_config.num_ubatches if parallel_config.use_ubatching else 1
+ 
+ 
++# E112: VLLM_MEOW_TUNE=<json file>, for tests (see the scheduler): its "dbo_min" in
++# place of the prompt threshold. Change it only while no step runs: both ranks read it.
++_MEOW_TUNE = os.environ.get("VLLM_MEOW_TUNE")
++
++
++def _meow_dbo_min(default: int) -> int:
++    if not _MEOW_TUNE:
++        return default
++    try:
++        with open(_MEOW_TUNE) as f:
++            return int(json.load(f).get("dbo_min", default))
++    except (OSError, ValueError):
++        return default
++
++
+ def check_ubatch_thresholds(
+     config: ParallelConfig, num_tokens: int, uniform_decode: bool
+ ) -> bool:
+@@ -144,7 +161,7 @@ def check_ubatch_thresholds(
+     if uniform_decode:
+         return num_tokens >= config.dbo_decode_token_threshold
+     else:
+-        return num_tokens >= config.dbo_prefill_token_threshold
++        return num_tokens >= _meow_dbo_min(config.dbo_prefill_token_threshold)
+ 
+ 
+ # This pads the last ubatch slice out to the total number of tokens

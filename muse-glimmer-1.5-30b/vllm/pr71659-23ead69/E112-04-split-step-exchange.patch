@@ -1,0 +1,421 @@
+From 3b80c76e631b7605fac9263c38d379970b427ee4 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-04: split prompt steps: all-reduce over the copy
+ engines, our launch library for the 4-bit products
+
+VLLM_MEOW_CE_AR=1: cudaMemcpyAsync into the peer's IPC buffer, stream wait/write values as flags, the add on
+the compute stream, so the exchange takes no SM from the other half's matrix products. VLLM_MEOW_DBO_IPC=1:
+steps that are not split keep FlashInfer's PCIe IPC all-reduce under --enable-dbo. VLLM_MEOW_MARLIN_G15=<lib>
+and VLLM_MEOW_MARLIN_PLANS=<json>: launch library and plans of ext/marlin (NVFP4 and INT4 weights).
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-04.
+---
+ .../flashinfer_pcie_ipc_all_reduce.py         |  19 +-
+ .../meow_ce_all_reduce.py                     | 167 ++++++++++++++++++
+ vllm/distributed/parallel_state.py            |   9 +
+ .../layers/quantization/utils/marlin_utils.py |  86 +++++++++
+ vllm/v1/worker/gpu/ubatch_utils.py            |  21 +++
+ 5 files changed, 301 insertions(+), 1 deletion(-)
+ create mode 100644 vllm/distributed/device_communicators/meow_ce_all_reduce.py
+
+diff --git a/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py b/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
+index e7f8b7c02..a60b08dc7 100644
+--- a/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
++++ b/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
+@@ -8,6 +8,7 @@ existing FlashInfer MNNVL/TRT-LLM all-reduce implementation, so it intentionally
+ lives behind a separate wrapper and an opt-in environment variable.
+ """
+ 
++import os
+ from collections.abc import Sequence
+ from contextlib import contextmanager
+ from pathlib import Path
+@@ -30,6 +31,12 @@ if TYPE_CHECKING:
+ 
+ logger = init_logger(__name__)
+ 
++
++def _ubatch_contexts() -> dict:
++    from vllm.v1.worker import ubatching
++
++    return ubatching._THREAD_ID_TO_CONTEXT
++
+ _SUPPORTED_WORLD_SIZES = (2, 4, 8)
+ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+ 
+@@ -172,6 +179,8 @@ class FlashInferPcieIpcAllReduce:
+ 
+     def should_use(self, inp: torch.Tensor) -> bool:
+         workspace = self.workspace
++        if len(_ubatch_contexts()) > 0:  # E112: one-stream workspace, not in a microbatch
++            return False
+         return bool(
+             not self.disabled
+             and workspace is not None
+@@ -231,7 +240,15 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
+     pcie_comm = communicator.fi_pcie_ipc_ar_comm
+     if pcie_comm is None or pcie_comm.disabled:
+         return
+-    if worker.vllm_config.parallel_config.use_ubatching:
++    parallel_config = worker.vllm_config.parallel_config
++    # E112: VLLM_MEOW_DBO_IPC=1 keeps the IPC all-reduce
++    # for steps that are not split into microbatches (decode, short prompts) when the
++    # schedule is all-reduce-overlap; `should_use` refuses it inside a microbatch.
++    meow_keep = (
++        os.environ.get("VLLM_MEOW_DBO_IPC", "0") == "1"
++        and parallel_config.dbo_schedule == "all-reduce-overlap"
++    )
++    if parallel_config.use_ubatching and not meow_keep:
+         logger.warning_once(
+             "FlashInfer PCIe IPC all-reduce does not yet support DBO or "
+             "multi-ubatch execution; falling back to another backend."
+diff --git a/vllm/distributed/device_communicators/meow_ce_all_reduce.py b/vllm/distributed/device_communicators/meow_ce_all_reduce.py
+new file mode 100644
+index 000000000..f3eae2aa6
+--- /dev/null
++++ b/vllm/distributed/device_communicators/meow_ce_all_reduce.py
+@@ -0,0 +1,167 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""All-reduce of a split prompt step over the copy engines (E112).
++
++Two ranks on one node, CUDA IPC. Under the `all-reduce-overlap` schedule the
++all-reduce of one microbatch runs while the other microbatch computes. NCCL's
++kernel takes SMs, and a Marlin launch is one block per SM: its last blocks then
++wait for NCCL, or share an SM with it and both slow down. A peer copy by the copy
++engine takes no SM: 26 GB/s each way at the same time on PCIe 4.0 x16, 1.05 ms for
++2,048 rows of 6,656 bf16.
++
++Per all-reduce k, slot s = k % SLOTS:
++  comm stream:    wait until the peer has used slot s (k - SLOTS); copy my rows
++                  into the peer's slot s; write k to the peer's `arrived[s]`;
++                  wait until my `arrived[s]` is k
++  compute stream: out = my rows + slot s; write k to the peer's `used[s]`
++The waits are stream operations (cuStreamWaitValue32), no SM and no host sync.
++
++VLLM_MEOW_CE_AR=1 turns it on. VLLM_MEOW_CE_AR_CHECK=1 compares every result with
++NCCL's and logs the differing elements.
++"""
++
++import ctypes
++
++import torch
++import torch.distributed as dist
++
++from vllm.logger import init_logger
++from vllm.utils.torch_utils import current_stream
++
++logger = init_logger(__name__)
++
++SLOTS = 2
++_WAIT_GEQ = 0
++_D2D = 3
++
++
++class _IpcHandle(ctypes.Structure):
++    _fields_ = [("reserved", ctypes.c_ubyte * 64)]
++
++
++def _check(code: int, what: str) -> None:
++    if code:
++        raise RuntimeError(f"copy-engine all-reduce: {what} failed, CUDA error {code}")
++
++
++class CopyEngineAllReduce:
++    def __init__(self, cpu_group, device: torch.device, slot_bytes: int) -> None:
++        assert dist.get_world_size(cpu_group) == 2
++        rank = dist.get_rank(cpu_group)
++        self.device = device
++        self.slot_bytes = (slot_bytes + 4095) // 4096 * 4096
++        self.rt = ctypes.CDLL("libcudart.so.13")
++        self.cu = ctypes.CDLL("libcuda.so.1")
++        self.write = self.cu.cuStreamWriteValue32_v2
++        self.wait = self.cu.cuStreamWaitValue32_v2
++        total = SLOTS * self.slot_bytes + 4096
++        mine = ctypes.c_void_p()
++        with torch.cuda.device(device):
++            _check(
++                self.rt.cudaMalloc(ctypes.byref(mine), ctypes.c_size_t(total)),
++                "cudaMalloc",
++            )
++            _check(self.rt.cudaMemset(mine, 0, ctypes.c_size_t(total)), "cudaMemset")
++            torch.cuda.synchronize()
++            handle = _IpcHandle()
++            _check(
++                self.rt.cudaIpcGetMemHandle(ctypes.byref(handle), mine),
++                "cudaIpcGetMemHandle",
++            )
++            handles: list = [None, None]
++            dist.all_gather_object(handles, bytes(handle), group=cpu_group)
++            peer = ctypes.c_void_p()
++            _check(
++                self.rt.cudaIpcOpenMemHandle(
++                    ctypes.byref(peer),
++                    _IpcHandle.from_buffer_copy(handles[1 - rank]),
++                    1,
++                ),
++                "cudaIpcOpenMemHandle",
++            )
++        assert mine.value is not None and peer.value is not None
++        self.mine, self.peer = mine.value, peer.value
++        # flag words after the slots: arrived[SLOTS], used[SLOTS], 64 bytes apart
++        self.arrived = SLOTS * self.slot_bytes
++        self.used = self.arrived + 64 * SLOTS
++        self.seq = 0
++        self.calls = 0
++
++    def fits(self, x: torch.Tensor) -> bool:
++        return x.is_cuda and x.is_contiguous() and 0 < x.nbytes <= self.slot_bytes
++
++    def send(self, x: torch.Tensor) -> int:
++        """On the comm stream: push x to the peer, wait for the peer's rows."""
++        self.seq += 1
++        k, slot = self.seq, self.seq % SLOTS
++        stream = ctypes.c_void_p(current_stream().cuda_stream)
++        if k > SLOTS:
++            _check(
++                self.wait(
++                    stream,
++                    ctypes.c_uint64(self.mine + self.used + 64 * slot),
++                    ctypes.c_uint32(k - SLOTS),
++                    _WAIT_GEQ,
++                ),
++                "wait for the slot",
++            )
++        _check(
++            self.rt.cudaMemcpyAsync(
++                ctypes.c_void_p(self.peer + slot * self.slot_bytes),
++                ctypes.c_void_p(x.data_ptr()),
++                ctypes.c_size_t(x.nbytes),
++                _D2D,
++                stream,
++            ),
++            "peer copy",
++        )
++        _check(
++            self.write(
++                stream,
++                ctypes.c_uint64(self.peer + self.arrived + 64 * slot),
++                ctypes.c_uint32(k),
++                0,
++            ),
++            "arrival flag",
++        )
++        _check(
++            self.wait(
++                stream,
++                ctypes.c_uint64(self.mine + self.arrived + 64 * slot),
++                ctypes.c_uint32(k),
++                _WAIT_GEQ,
++            ),
++            "wait for the peer's rows",
++        )
++        return k
++
++    def finish(self, x: torch.Tensor, k: int) -> torch.Tensor:
++        """On the compute stream, after the comm stream's event: add and release."""
++        slot = k % SLOTS
++        out = _add_from_pointer(x, self.mine + slot * self.slot_bytes)
++        _check(
++            self.write(
++                ctypes.c_void_p(current_stream().cuda_stream),
++                ctypes.c_uint64(self.peer + self.used + 64 * slot),
++                ctypes.c_uint32(k),
++                0,
++            ),
++            "release flag",
++        )
++        self.calls += 1
++        if self.calls == 1:
++            logger.info(
++                "Copy-engine all-reduce in use: first call %s, %d slots of %.1f MiB",
++                tuple(x.shape),
++                SLOTS,
++                self.slot_bytes / 2**20,
++            )
++        return out
++
++
++def _add_from_pointer(x: torch.Tensor, ptr: int) -> torch.Tensor:
++    other = torch._C._construct_storage_from_data_pointer(ptr, x.device, x.nbytes)
++    view = torch.empty(0, dtype=x.dtype, device=x.device).set_(
++        other, 0, x.shape, x.stride()
++    )
++    return torch.add(x, view)
+diff --git a/vllm/distributed/parallel_state.py b/vllm/distributed/parallel_state.py
+index b7974d892..6d0cfac0f 100644
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -759,12 +759,21 @@ class GroupCoordinator:
+         # stream while the other microbatch computes. Under the vllm.all_reduce
+         # custom op, so compiled graphs reach it too; no-ops outside a microbatch.
+         from vllm.v1.worker.ubatching import (
++            dbo_enabled,
+             dbo_switch_to_comm_sync,
+             dbo_yield_and_switch_from_comm_to_compute,
+         )
+ 
+         # Launch before yielding: the comm stream then waits on a compute event
+         # recorded after every read of whichever freed block the output reuses.
++        ce = getattr(self.device_communicator, "meow_ce", None)
++        if ce is not None and dbo_enabled("all-reduce-overlap") and ce.fits(input_):
++            # E112: the copy engines move the rows, the add runs on the compute
++            # stream; no SM is taken from the other microbatch.
++            dbo_switch_to_comm_sync("all-reduce-overlap")
++            ticket = ce.send(input_)
++            dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
++            return ce.finish(input_, ticket)
+         dbo_switch_to_comm_sync("all-reduce-overlap")
+         out = self.device_communicator.all_reduce(input_)
+         dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
+diff --git a/vllm/model_executor/layers/quantization/utils/marlin_utils.py b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
+index e7b3ca724..29fd43b37 100644
+--- a/vllm/model_executor/layers/quantization/utils/marlin_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
+@@ -5,6 +5,8 @@
+ import math
+ 
+ import numpy
++import os
++
+ import torch
+ 
+ import vllm.envs as envs
+@@ -436,6 +438,70 @@ def get_marlin_workspace(device: torch.device) -> torch.Tensor:
+     )
+ 
+ 
++# E112: our Marlin launch library (ext/marlin beside the patches).
++# VLLM_MEOW_MARLIN_G15=<meow_g15.so> turns it on; unset or not loadable = vLLM's op.
++# VLLM_MEOW_DBO_COMM_SMS (default 4): SMs a split prompt step leaves to the
++# all-reduce on the other stream. A Marlin launch is one block per SM: with any SM
++# taken, its last blocks start when the all-reduce ends and nothing overlaps.
++# VLLM_MEOW_MARLIN_PLANS=<json>: {"<type id>:<K>:<N>": [[max rows, tk, tn, threads,
++# blocks], ...]}, the first entry that covers the rows; without one, upstream's plan.
++_MEOW_G15: dict = {}
++
++
++def _meow_g15_load() -> None:
++    import json
++
++    _MEOW_G15.update(on=False, plans={}, types=())
++    lib = os.environ.get("VLLM_MEOW_MARLIN_G15", "")
++    if not lib:
++        return
++    try:
++        torch.ops.load_library(lib)
++        plans = os.environ.get("VLLM_MEOW_MARLIN_PLANS", "")
++        if plans:
++            with open(plans) as f:
++                _MEOW_G15["plans"] = json.load(f)
++        _MEOW_G15.update(
++            on=True,
++            types=(scalar_types.float4_e2m1f.id, scalar_types.uint4b8.id),
++            sms=num_compute_units(torch.accelerator.current_device_index()),
++            comm=int(os.environ.get("VLLM_MEOW_DBO_COMM_SMS", "4")),
++        )
++        logger.info(
++            "E112 Marlin launch library on: %s, %d planned shapes, %d SMs left to "
++            "the all-reduce in split steps",
++            lib,
++            len(_MEOW_G15["plans"]),
++            _MEOW_G15["comm"],
++        )
++    except Exception as e:
++        logger.warning("E112 Marlin launch library off, load failed: %s", e)
++
++
++def _meow_g15_plan(type_id, b_scales, size_m, size_n, size_k):
++    """(sms, tk, tn, threads, blocks) for our op, or None for vLLM's op."""
++    if not _MEOW_G15:
++        _meow_g15_load()
++    if not _MEOW_G15["on"] or type_id not in _MEOW_G15["types"]:
++        return None
++    if type_id == scalar_types.float4_e2m1f.id:
++        if b_scales.dtype != torch.float8_e4m3fn:  # MXFP4
++            return None
++    elif b_scales.dtype != torch.bfloat16 or size_k // b_scales.size(0) not in (
++        128,
++        size_k,
++    ):
++        return None
++    from vllm.v1.worker import ubatching
++
++    if ubatching._THREAD_ID_TO_CONTEXT and _MEOW_G15["comm"] > 0:
++        return (_MEOW_G15["sms"] - _MEOW_G15["comm"], 0, 0, 0, 0)
++    for row in _MEOW_G15["plans"].get(f"{type_id}:{size_k}:{size_n}", ()):
++        if size_m <= row[0]:
++            return (0, *row[1:])
++    return None
++
++
+ def _marlin_gemm(
+     a: torch.Tensor,
+     b_q_weight: torch.Tensor,
+@@ -454,6 +520,26 @@ def _marlin_gemm(
+ ) -> torch.Tensor:
+     if workspace is None:
+         workspace = get_marlin_workspace(a.device)
++    meow = _meow_g15_plan(b_q_type_id, b_scales, size_m, size_n, size_k)
++    if meow is not None:
++        return torch.ops.meow_g15.gemm(
++            a,
++            None,
++            b_q_weight,
++            b_bias,
++            b_scales,
++            global_scale,
++            b_zeros,
++            workspace,
++            b_q_type_id,
++            size_m,
++            size_n,
++            size_k,
++            use_atomic_add,
++            use_fp32_reduce,
++            is_zp_float,
++            *meow,
++        )
+     return torch.ops._C.marlin_gemm(
+         a,
+         None,
+diff --git a/vllm/v1/worker/gpu/ubatch_utils.py b/vllm/v1/worker/gpu/ubatch_utils.py
+index b88cb6ab2..1fe6eb61c 100644
+--- a/vllm/v1/worker/gpu/ubatch_utils.py
++++ b/vllm/v1/worker/gpu/ubatch_utils.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Microbatching (DBO) helpers for the V2 GPU model runner."""
+ 
++import os
+ import threading
+ from collections.abc import Callable
+ from contextlib import ExitStack
+@@ -365,6 +366,26 @@ class UBatchRunner:
+             )
+             if pynccl_comm is not None:
+                 pynccl_comm.bind_stream(self.comm_stream)
++            if (
++                os.environ.get("VLLM_MEOW_CE_AR", "0") == "1"
++                and get_tp_group().world_size == 2
++            ):
++                # E112: copy-engine all-reduce for the split steps (collective).
++                from vllm.distributed.device_communicators.meow_ce_all_reduce import (
++                    CopyEngineAllReduce,
++                )
++
++                model_config = vllm_config.model_config
++                rows = (
++                    vllm_config.scheduler_config.max_num_batched_tokens
++                    // self.num_ubatches
++                    + 64
++                )
++                get_tp_group().device_communicator.meow_ce = CopyEngineAllReduce(
++                    get_tp_group().cpu_group,
++                    device,
++                    rows * model_config.get_hidden_size() * model_config.dtype.itemsize,
++                )
+         self._pending_finish: Callable[[], Any] | None = None
+         self.sm_control = create_sm_control_context(self.parallel_config)
+         current_platform.prepare_ubatch_streams(

@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112: sliding-window groups keep only the windows that end at a
+ checkpoint (Muse Glimmer 1.5)
+
+Of the 52 target layers 39, and the drafter, see 2,048 tokens. The server already looks a window group up by
+the window behind the hit; only the store still wrote every chunk. Uses the checkpoints of E014
+(LMCACHE_MEOW_CKPT_K).
+
+Card: muse-glimmer-1.5-30b/lmcache/v0.5.6/README.md.
+---
+ lmcache/integration/vllm/meow_checkpoint.py | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/lmcache/integration/vllm/meow_checkpoint.py b/lmcache/integration/vllm/meow_checkpoint.py
+index 0801693..13094fc 100644
+--- a/lmcache/integration/vllm/meow_checkpoint.py
++++ b/lmcache/integration/vllm/meow_checkpoint.py
+@@ -23,6 +23,7 @@ import os
+ 
+ _GDN = "gdn"
+ _DRAFTER = "drafter"
++_WINDOW = "window"
+ _ATTENTION = "attention"
+ _SCRATCH = "scratch"
+ _NULL_BLOCK_ID = 0
+@@ -43,7 +44,9 @@ class GroupRole:
+ # First Party
+ from lmcache.integration.vllm.meow_vllm_groups import (
+     group_is_scratch,
++    group_is_sliding,
+     group_mamba_prefix_caching,
++    group_sliding_window,
+     is_managed_group,
+ )
+ 
+@@ -122,6 +125,11 @@ def roles_from_kv_cache_groups(groups: object) -> list[GroupRole]:
+                 roles.append(GroupRole(_SCRATCH))
+             elif group_mamba_prefix_caching(group):
+                 roles.append(GroupRole(_GDN))
++            elif group_is_sliding(group) and group_sliding_window(group) > 0:
++                # E112 (Muse Glimmer 1.5): 39 of 52 target layers and the drafter see
++                # 2,048 tokens. A hit needs only the window behind its end, so these
++                # groups keep the chunks of a window ending at a checkpoint.
++                roles.append(GroupRole(_WINDOW, group_sliding_window(group)))
+             else:
+                 roles.append(GroupRole(_ATTENTION))
+             continue
+@@ -261,7 +269,7 @@ def apply_store_checkpoint(
+             )
+         if role.kind == _GDN:
+             kept = gdn_kept
+-        elif role.kind == _DRAFTER:
++        elif role.kind in (_DRAFTER, _WINDOW):
+             window_chunks = (role.window_tokens + chunk_size - 1) // chunk_size
+             kept = _drafter_kept(gdn_kept, window_chunks)
+         else:
+-- 
+2.43.0
+

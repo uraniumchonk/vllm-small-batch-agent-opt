@@ -1,0 +1,806 @@
+From 626207cab355337580006a3c404e33bf726c0844 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-15: prefix-cache hits end at the last equal token
+
+VLLM_MEOW_SWA_PARTIAL=1. Window groups take hits on every 64-token hash boundary whose window is cached, all
+groups register the boundaries inside a block, and TailIndex remembers the tokens behind the last boundary of
+a prompt and of its answer and compares them one by one. The block a hit ends in is copied; its keys move to
+the copy when nobody else holds it.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-15.
+---
+ vllm/v1/core/block_pool.py                   |  86 ++++++++-
+ vllm/v1/core/kv_cache_coordinator.py         |  27 ++-
+ vllm/v1/core/kv_cache_manager.py             |   5 +
+ vllm/v1/core/kv_cache_planning.py            |   3 +
+ vllm/v1/core/kv_cache_utils.py               |  17 +-
+ vllm/v1/core/meow_tails.py                   | 167 +++++++++++++++++
+ vllm/v1/core/single_type_kv_cache_manager.py | 181 ++++++++++++++++++-
+ 7 files changed, 468 insertions(+), 18 deletions(-)
+ create mode 100644 vllm/v1/core/meow_tails.py
+
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+index 0893e89de..8bdbff60e 100644
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -178,6 +178,11 @@ class BlockPool:
+         # of the LRU tail, if it still holds that hash. Empty unless the switch
+         # is on, so `free_blocks` pays one dict truth test.
+         self._deprioritize_when_freed: dict[int, Any] = {}
++        # E112 (VLLM_MEOW_SWA_PARTIAL; set by the hybrid coordinator): an entry
++        # for a prefix that ends inside a block stays when the block holds more.
++        # Attention blocks only grow, so each such prefix stays right; a Mamba
++        # block holds one state, whose older entries must go.
++        self.keep_partial_entries = False
+         # E106 (VLLM_MEOW_COW_GUARD, default on; 0 turns it off): ids of the
+         # blocks taken from the pool or given a prefix-cache entry since
+         # `new_step_starts`, i.e. in the current schedule call. Such a block is
+@@ -293,13 +298,24 @@ class BlockPool:
+                     blk.block_hash_num_tokens is not None
+                     and blk.block_hash_num_tokens < num_hash_tokens
+                 )
+-                removed_hashes = self._remove_cached_block_hashes(blk)
+-                self._emit_block_removed_events(removed_hashes)
++                if self.keep_partial_entries:
++                    self._demote_block_hash(blk)
++                else:
++                    removed_hashes = self._remove_cached_block_hashes(blk)
++                    self._emit_block_removed_events(removed_hashes)
+             self._insert_block_hash(
+                 block_hash_with_group_id,
+                 blk,
+                 num_tokens=num_hash_tokens,
+             )
++            if self.keep_partial_entries:
++                self._insert_boundary_hashes(
++                    request,
++                    blk,
++                    num_hash_tokens - block_size,
++                    num_hash_tokens - self.hash_block_size,
++                    group_suffix,
++                )
+             if new_hashes is not None:
+                 new_hashes.append(maybe_convert_block_hash(block_hash))
+ 
+@@ -550,8 +566,11 @@ class BlockPool:
+             and block.block_hash_num_tokens is not None
+             and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
+         ):
+-            removed_hashes = self._remove_cached_block_hashes(block)
+-            self._emit_block_removed_events(removed_hashes)
++            if self.keep_partial_entries:
++                self._demote_block_hash(block)
++            else:
++                removed_hashes = self._remove_cached_block_hashes(block)
++                self._emit_block_removed_events(removed_hashes)
+         self._insert_block_hash(
+             block_hash_with_group_id,
+             block,
+@@ -628,6 +647,65 @@ class BlockPool:
+         block_start = (num_hash_blocks - 1) * self.hash_block_size
+         return parent_hash, block_start
+ 
++    def cache_tail(
++        self,
++        request: Request,
++        block: KVCacheBlock,
++        block_start: int,
++        num_tokens: int,
++        kv_cache_group_id: int,
++        key: BlockHash | None = None,
++    ) -> None:
++        """E112 (`TailIndex`): make a block that is not full reachable, for the
++        prefix of `num_tokens` tokens under `key`, or without one at every hash
++        boundary from `block_start` to `num_tokens`."""
++        group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
++        if key is None:
++            self._insert_boundary_hashes(
++                request, block, block_start, num_tokens, group_suffix
++            )
++        else:
++            self._insert_longest_hash(
++                BlockHashWithGroupId(key + group_suffix), block, num_tokens
++            )
++
++    def _insert_boundary_hashes(
++        self,
++        request: Request,
++        block: KVCacheBlock,
++        start: int,
++        end: int,
++        group_suffix: bytes,
++    ) -> None:
++        """Insert the prefix hash at every hash boundary in `(start, end]`."""
++        for num_tokens in range(end, start, -self.hash_block_size):
++            block_hash = request.block_hashes[num_tokens // self.hash_block_size - 1]
++            self._insert_longest_hash(
++                BlockHashWithGroupId(block_hash + group_suffix), block, num_tokens
++            )
++
++    def _insert_longest_hash(
++        self, key: BlockHashWithGroupId, block: KVCacheBlock, num_tokens: int
++    ) -> None:
++        """Insert a hash; the one of the longest prefix is the block's primary."""
++        if (
++            block.block_hash is not None
++            and block.block_hash_num_tokens is not None
++            and block.block_hash_num_tokens < num_tokens
++            and not self.cached_block_hash_to_block.contain(key, block.block_id)
++        ):
++            self._demote_block_hash(block)
++        self._insert_block_hash(key, block, num_tokens=num_tokens)
++
++    def _demote_block_hash(self, block: KVCacheBlock) -> None:
++        """E112: make the block's primary hash one of its other entries, so that
++        a longer prefix of the same contents can become the primary one."""
++        assert block.block_hash is not None
++        self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
++            block.block_hash
++        )
++        block.reset_hash()
++
+     def _remove_cached_block_hashes(
+         self,
+         block: KVCacheBlock,
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index ebfaa60fb..e8cd90f34 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -9,8 +9,10 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import (
+     BlockHash,
+     KVCacheBlock,
++    has_partial_window_hits,
+     partial_hash_hits_enabled,
+ )
++from vllm.v1.core.meow_tails import TailIndex
+ from vllm.v1.core.single_type_kv_cache_manager import (
+     CrossAttentionManager,
+     FullAttentionManager,
+@@ -84,6 +86,8 @@ class KVCacheCoordinator(ABC):
+     """Coordinate the KV cache of different KV cache groups."""
+ 
+     enable_partial_hash_hits = False
++    # E112 (VLLM_MEOW_SWA_PARTIAL): hits that end at the last equal token
++    tails: TailIndex | None = None
+ 
+     def __init__(
+         self,
+@@ -342,6 +346,8 @@ class KVCacheCoordinator(ABC):
+                 retention_interval=self.retention_interval,
+                 replay_boundaries=boundaries,
+             )
++        if self.tails is not None:
++            self.tails.prompt_step(request, num_cacheable_tokens)
+ 
+     def emit_cached_block_events(
+         self, request: Request, computed_blocks: tuple[list[KVCacheBlock], ...]
+@@ -365,6 +371,8 @@ class KVCacheCoordinator(ABC):
+             return False
+         for manager in self.single_type_managers:
+             manager.reset_prefix_cache()
++        if self.tails is not None:
++            self.tails.clear()
+         return True
+ 
+     def _cache_last_step(self, request: Request) -> None:
+@@ -376,10 +384,15 @@ class KVCacheCoordinator(ABC):
+             RequestStatus.FINISHED_LENGTH_CAPPED,
+             RequestStatus.FINISHED_REPETITION,
+         ):
+-            self.cache_blocks(
+-                request,
+-                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
++            num_tokens = max(
++                0, request.num_computed_tokens - request.num_in_flight_tokens
+             )
++            self.cache_blocks(request, num_tokens)
++            if self.tails is not None:
++                # accepted drafts behind a stop token are computed, but not output
++                self.tails.remember(request, min(num_tokens, request.num_tokens))
++        if self.tails is not None:
++            self.tails.forget(request.request_id)
+ 
+     def free(self, request: Request) -> None:
+         """Free the blocks for the request.
+@@ -657,8 +670,16 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
+             )
+         )
+         cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
++        # E112: every group registers the same tails, or no hit could end there
++        self.block_pool.keep_partial_entries = self.enable_partial_hash_hits and any(
++            has_partial_window_hits(group) for group in kv_cache_config.kv_cache_groups
++        )
+         for manager in self.single_type_managers:
+             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
++            manager.keeps_tails = self.block_pool.keep_partial_entries
++        if self.block_pool.keep_partial_entries:
++            assert num_hash_lookahead_tokens == 0 and not enable_kv_cache_events
++            self.tails = TailIndex(self.single_type_managers, self.block_pool)
+         self.verify_and_split_kv_cache_groups()
+ 
+     @property
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 35e0fc542..2644b1d23 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -372,6 +372,11 @@ class KVCacheManager:
+         shared_prefix_boundary = (
+             num_new_computed_tokens + num_uncached if num_uncached else 0
+         )
++        if self.coordinator.tails is not None:
++            # E112: from the hash boundary on to the last equal token
++            computed_blocks, num_new_computed_tokens = self.coordinator.tails.extend(
++                request, computed_blocks, num_new_computed_tokens, max_cache_hit_length
++            )
+ 
+         blocks = self.create_kv_cache_blocks(computed_blocks)
+         return blocks, num_new_computed_tokens, shared_prefix_boundary
+diff --git a/vllm/v1/core/kv_cache_planning.py b/vllm/v1/core/kv_cache_planning.py
+index 02218f875..5efdae68b 100644
+--- a/vllm/v1/core/kv_cache_planning.py
++++ b/vllm/v1/core/kv_cache_planning.py
+@@ -1554,6 +1554,8 @@ def get_global_kv_cache_groups(
+     extra_retained_tokens = vllm_config.num_reprefillable_tokens
+     # E112: keep the window behind a finished turn (`Params.turn_tokens`)
+     turn_tokens = int(os.environ.get("VLLM_MEOW_SWA_TURN", "0") or 0)
++    # E112: hits that end inside a window block (`Params.partial_hits`)
++    partial_hits = os.environ.get("VLLM_MEOW_SWA_PARTIAL", "0") == "1"
+     for layer_name, layer_config in merged_layer_configs.items():
+         config = layer_config.manager_config
+         if isinstance(config.params, SlidingWindowManager.Params):
+@@ -1562,6 +1564,7 @@ def get_global_kv_cache_groups(
+                 manager_config=config.replace_params(
+                     extra_retained_tokens=extra_retained_tokens,
+                     turn_tokens=turn_tokens,
++                    partial_hits=partial_hits,
+                 ),
+             )
+ 
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+index 9dc986554..9b36b352d 100644
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -799,6 +799,14 @@ def is_mamba_prefix_caching_group(group: KVCacheGroup) -> bool:
+     )
+ 
+ 
++def has_partial_window_hits(group: KVCacheGroup) -> bool:
++    """E112 (VLLM_MEOW_SWA_PARTIAL): whether a sliding-window group's hits may
++    end inside a block, on a hash boundary."""
++    return group.prefix_cacheable and bool(
++        getattr(group.manager_config.params, "partial_hits", False)
++    )
++
++
+ def _unsupported_fine_grained_managers(
+     kv_cache_groups: Sequence[KVCacheGroup],
+     hash_block_size: int,
+@@ -816,6 +824,7 @@ def _unsupported_fine_grained_managers(
+             for group, manager_cls in zip(kv_cache_groups, classes)
+             if group.prefix_cacheable
+             and not manager_cls.supports_fine_grained_hash_lookup
++            and not has_partial_window_hits(group)
+             and resolve_dcp_kv_block_size(group, dcp_world_size) != hash_block_size
+         }
+     )
+@@ -827,7 +836,8 @@ def partial_hash_hits_enabled(
+     dcp_world_size: int = 1,
+     manager_classes: Sequence[type["SingleTypeKVCacheManager"]] | None = None,
+ ) -> bool:
+-    """Whether aligned Mamba states support sub-block prefix-cache hits.
++    """Whether aligned Mamba states, or the window tails of E112, support
++    sub-block prefix-cache hits.
+ 
+     If `manager_classes` (one per group) is given, also require every other
+     prefix-cacheable group to support fine-grained lookups.
+@@ -839,6 +849,11 @@ def partial_hash_hits_enabled(
+             or (dcp_world_size > 1 and group.block_size >= hash_block_size)
+         )
+         for group in kv_cache_groups
++    ) and not any(
++        dcp_world_size == 1
++        and has_partial_window_hits(group)
++        and group.block_size > hash_block_size
++        for group in kv_cache_groups
+     ):
+         return False
+     if manager_classes is None:
+diff --git a/vllm/v1/core/meow_tails.py b/vllm/v1/core/meow_tails.py
+new file mode 100644
+index 000000000..b0186536b
+--- /dev/null
++++ b/vllm/v1/core/meow_tails.py
+@@ -0,0 +1,167 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""E112 (VLLM_MEOW_SWA_PARTIAL=1): prefix-cache hits that end at the last equal
++token.
++
++Cached blocks are found by the chained hash at a hash boundary, every
++`hash_block_size` tokens. Behind the last boundary of a turn there are up to
++`hash_block_size - 1` tokens without one, which the next turn would compute again.
++`TailIndex` remembers those tokens for the two places where a conversation goes
++on, the end of a prompt and the end of its answer, and the full cell before them.
++A hit on a boundary is compared with the cell behind it token by token and goes on
++to the last equal one.
++
++The block holding such a tail is registered in every group under a key of its own,
++so the block pool drops the key together with the block. Attention blocks only
++grow: the part that a block holds for a prefix stays right while a request writes
++behind it, and a hit that ends inside a block works on a private copy.
++"""
++
++import hashlib
++from array import array
++from collections import OrderedDict
++from collections.abc import Sequence
++from typing import TYPE_CHECKING
++
++from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
++
++if TYPE_CHECKING:
++    from vllm.v1.core.block_pool import BlockPool
++    from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
++    from vllm.v1.request import Request
++
++
++class TailIndex:
++    MAX_BOUNDARIES = 8192
++    MAX_TAILS = 4
++    """Tails kept behind one boundary, e.g. the answers to one prompt."""
++
++    def __init__(
++        self, managers: Sequence["SingleTypeKVCacheManager"], block_pool: "BlockPool"
++    ) -> None:
++        self.managers = [
++            manager
++            for manager in managers
++            if manager.enable_caching
++            and manager.prefix_cacheable(manager.manager_config)
++        ]
++        self.block_pool = block_pool
++        self.cell = block_pool.hash_block_size
++        # Hash at a boundary -> the key of the blocks that hold what follows -> the
++        # tokens that follow, at most one cell.
++        self._tails: OrderedDict[BlockHash, dict[BlockHash, list[int]]] = OrderedDict()
++        self._prompt_done: set[str] = set()
++
++    def clear(self) -> None:
++        self._tails.clear()
++
++    def forget(self, request_id: str) -> None:
++        self._prompt_done.discard(request_id)
++
++    def prompt_step(self, request: "Request", num_tokens: int) -> None:
++        """Remember the prompt's end in the step that computes it."""
++        if (
++            num_tokens >= request.num_prompt_tokens
++            and request.request_id not in self._prompt_done
++        ):
++            self._prompt_done.add(request.request_id)
++            self.remember(request, request.num_prompt_tokens)
++
++    def remember(self, request: "Request", num_tokens: int) -> None:
++        """Make the first `num_tokens` tokens of the request reachable: at the hash
++        boundaries inside the last block of every group, and token by token in the
++        last full cell and in what follows it."""
++        hashes = request.block_hashes
++        num_cells = min(num_tokens // self.cell, len(hashes))
++        if not num_cells:
++            return
++        boundary = num_cells * self.cell
++        if not all([m.cache_tail(request, boundary) for m in self.managers]):
++            return  # a group holds nothing there, so no hit can end there
++        if num_cells > 1:
++            self._add(
++                hashes[num_cells - 2],
++                hashes[num_cells - 1],
++                self._text(request, boundary - self.cell, boundary),
++            )
++        tokens = self._text(request, boundary, min(num_tokens, boundary + self.cell - 1))
++        if not tokens:
++            return
++        key = BlockHash(
++            hashlib.sha256(
++                b"tail" + hashes[num_cells - 1] + array("q", tokens).tobytes()
++            ).digest()
++        )
++        end = boundary + len(tokens)
++        if all([m.cache_tail(request, end, key) for m in self.managers]):
++            self._add(hashes[num_cells - 1], key, tokens)
++
++    def extend(
++        self,
++        request: "Request",
++        blocks: tuple[list[KVCacheBlock], ...],
++        hit: int,
++        max_hit: int,
++    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
++        """Extend a hit that ends on a hash boundary to the last equal token."""
++        if not hit or hit % self.cell:
++            return blocks, hit
++        tails = self._tails.get(request.block_hashes[hit // self.cell - 1])
++        if not tails:
++            return blocks, hit
++        tokens = self._text(request, hit, min(hit + self.cell - 1, max_hit))
++        best, tail_blocks = 0, None
++        for key, tail in reversed(tails.items()):
++            equal = 0
++            for a, b in zip(tokens, tail):
++                if a != b:
++                    break
++                equal += 1
++            if equal > best and (found := self._find(key, hit, request.num_tokens)):
++                best, tail_blocks = equal, found
++        if tail_blocks is None:
++            return blocks, hit
++        extended = list(blocks)
++        for manager, block in zip(self.managers, tail_blocks):
++            group_id = manager.kv_cache_group_id
++            head = blocks[group_id][: hit // manager.block_size]
++            extended[group_id] = [*head, block]
++        return tuple(extended), hit + best
++
++    def _find(
++        self, key: BlockHash, hit: int, num_request_tokens: int
++    ) -> list[KVCacheBlock] | None:
++        """Every group's block behind `hit`, or None if a needed one is gone."""
++        blocks: list[KVCacheBlock] = []
++        for manager in self.managers:
++            if not manager.needs_tail(hit, num_request_tokens):
++                blocks.append(self.block_pool.null_block)
++                continue
++            found = self.block_pool.get_cached_block(key, [manager.kv_cache_group_id])
++            if not found:
++                return None
++            blocks.append(found[0])
++        return blocks
++
++    def _add(self, boundary: BlockHash, key: BlockHash, tokens: list[int]) -> None:
++        if not tokens:
++            return
++        tails = self._tails.setdefault(boundary, {})
++        self._tails.move_to_end(boundary)
++        tails.pop(key, None)
++        tails[key] = tokens
++        if len(tails) > self.MAX_TAILS:
++            del tails[next(iter(tails))]
++        if len(self._tails) > self.MAX_BOUNDARIES:
++            self._tails.popitem(last=False)
++
++    @staticmethod
++    def _text(request: "Request", start: int, end: int) -> list[int]:
++        """The tokens from `start` to `end`, up to the first one of a picture or
++        other media: their ids do not tell what they show."""
++        for feature in request.mm_features:
++            position = feature.mm_position
++            if position.offset < end and position.offset + position.length > start:
++                end = max(start, position.offset)
++                break
++        return request.all_token_ids[start:end]
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index c3162b25e..8db472711 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -256,6 +256,11 @@ class SingleTypeKVCacheManager(ABC):
+         # managers (full attention, mamba); harmlessly empty elsewhere.
+         self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
+         self._pending_cow_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
++        # E112 (VLLM_MEOW_SWA_PARTIAL, set by the hybrid coordinator): hits end at
++        # the last equal token, see `TailIndex`. And the requests whose hit ends where
++        # the last block's longest cached prefix does.
++        self.keeps_tails = False
++        self._hit_to_the_end: set[str] = set()
+         # Boundary-state offload hand-off for external KV connectors. A mamba
+         # block table is not append-only (interior states are
+         # nulled/freed and speculative blocks relocate in place), so a
+@@ -281,8 +286,33 @@ class SingleTypeKVCacheManager(ABC):
+         return (
+             len(new_computed_blocks) > 0
+             and num_local_computed_tokens % self.block_size != 0
++            and not new_computed_blocks[-1].is_null  # E112: see `needs_tail`
+         )
+ 
++    def needs_tail(self, hit: int, num_request_tokens: int) -> bool:
++        """E112 (`TailIndex`): whether a request of `num_request_tokens` tokens
++        reads this group's block behind a hit at the hash boundary `hit`."""
++        return True
++
++    def cache_tail(
++        self, request: Request, num_tokens: int, key: BlockHash | None = None
++    ) -> bool:
++        """E112 (`TailIndex`): make the block that holds the last of `num_tokens`
++        tokens reachable (`BlockPool.cache_tail`); False if it is gone."""
++        blocks = self.req_to_blocks.get(request.request_id, ())
++        index = (num_tokens - 1) // self.block_size
++        if index >= len(blocks) or blocks[index].is_null:
++            return False
++        self.block_pool.cache_tail(
++            request,
++            blocks[index],
++            index * self.block_size,
++            num_tokens,
++            self.kv_cache_group_id,
++            key,
++        )
++        return True
++
+     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
+         """Return a reservation, or None to use the allocation-based admission check."""
+         return None
+@@ -451,6 +481,12 @@ class SingleTypeKVCacheManager(ABC):
+             block_idx = num_local_computed_tokens // self.block_size
+             self._partial_hit_reqs[request_id] = (block_idx, new_computed_blocks[-1])
+             self.num_cached_block[request_id] = block_idx
++            if (
++                self.keeps_tails
++                and new_computed_blocks[-1].block_hash_num_tokens
++                == num_local_computed_tokens
++            ):
++                self._hit_to_the_end.add(request_id)
+ 
+     def allocate_external_computed_blocks(
+         self,
+@@ -620,6 +656,13 @@ class SingleTypeKVCacheManager(ABC):
+         req_blocks[block_idx] = cow_block
+         self._pending_cow_copies.append((source_block, cow_block))
+         cow_block.ref_cnt += 1
++        if request_id in self._hit_to_the_end:
++            self._hit_to_the_end.discard(request_id)
++            if source_block.ref_cnt == 1:
++                # E112: the conversation goes on in the copy, which holds all that
++                # the source can be found for. Without this every turn would leave a
++                # dead block per group in the cache.
++                self.block_pool.move_block_hashes(source_block, cow_block)
+ 
+     def cache_blocks(
+         self,
+@@ -741,6 +784,7 @@ class SingleTypeKVCacheManager(ABC):
+         req_blocks = self.req_to_blocks.pop(request_id, [])
+         self.num_cached_block.pop(request_id, None)
+         self._partial_hit_reqs.pop(request_id, None)
++        self._hit_to_the_end.discard(request_id)
+         return trim_null_head(req_blocks)
+ 
+     def free(self, request_id: str) -> None:
+@@ -990,7 +1034,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
+             replay_boundaries=replay_boundaries,
+         )
+         hash_block_size = self.block_pool.hash_block_size
+-        if self.block_size == hash_block_size:
++        if self.block_size == hash_block_size or self.keeps_tails:
+             return
+         self._cache_partial_tail_block(request, num_tokens)
+ 
+@@ -1100,6 +1144,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         request runs; no hit needs them. One hit alignment is enough for the
+         window behind an aligned end of the output to be whole when the request
+         finishes, so that `cache_blocks_on_free` can keep it for the next turn."""
++        partial_hits: bool = False
++        """E112 (VLLM_MEOW_SWA_PARTIAL): a hit may end inside a block, at any
++        hash boundary whose window is cached."""
+         rebuilt_by_replay: bool = False
+         """Left out of prefix caching without a replay window of its own:
+         another group's bounded replay recomputes enough tokens to rebuild it
+@@ -1227,6 +1274,15 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+             "SlidingWindowManager can only be used for sliding window groups"
+         )
+         assert dcp_world_size == 1, "DCP not support sliding window attn now."
++        if manager_config.params.partial_hits and alignment_tokens < block_size:
++            return cls._find_longest_partial_hit(
++                block_hashes,
++                max_length,
++                kv_cache_group_ids,
++                block_pool,
++                block_size,
++                manager_config.params.sliding_window,
++            )
+         # Sliding-window cache hits must stay at the group's physical block
+         # granularity. resolve_block_hashes() converts finer-grained hashes to
+         # that view when the hybrid-cache alignment is smaller than block_size.
+@@ -1296,6 +1352,52 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         hit_length = len(computed_blocks[0]) * block_size
+         return computed_blocks, hit_length
+ 
++    @classmethod
++    def _find_longest_partial_hit(
++        cls,
++        block_hashes: BlockHashList,
++        max_length: int,
++        kv_cache_group_ids: list[int],
++        block_pool: BlockPool,
++        block_size: int,
++        sliding_window: int,
++    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
++        """E112 (`Params.partial_hits`): the longest prefix that ends on a hash
++        boundary and whose window is cached: full blocks, and the block that holds
++        the boundary, found by the prefix hash there."""
++        unit = block_pool.hash_block_size
++        per_block = block_size // unit
++        end = min(max_length // unit, len(block_hashes))
++        while end > 0:
++            tail = block_pool.get_cached_block(
++                block_hashes[end - 1], kv_cache_group_ids
++            )
++            if not tail:
++                end -= 1
++                continue
++            last = (end - 1) // per_block
++            first = max(0, end * unit - (sliding_window - 1)) // block_size
++            window = [tail]
++            for i in range(last - 1, first - 1, -1):
++                cached = block_pool.get_cached_block(
++                    block_hashes[(i + 1) * per_block - 1], kv_cache_group_ids
++                )
++                if not cached:
++                    # No window that holds block i is whole: go on inside it.
++                    end = min(end - 1, (i + 1) * per_block)
++                    break
++                window.append(cached)
++            else:
++                window.reverse()
++                return (
++                    tuple(
++                        [block_pool.null_block] * first + list(blocks)
++                        for blocks in zip(*window)
++                    ),
++                    end * unit,
++                )
++        return tuple([] for _ in kv_cache_group_ids), 0
++
+     @classmethod
+     def reachable_block_mask(
+         cls,
+@@ -1314,7 +1416,12 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+             # Fast path: when the coordinator imposes no alignment constraint.
+             return None
+         block_size = block_size * dcp_world_size
+-        if alignment_tokens % block_size != 0:
++        partial_hits = (
++            manager_config.params.partial_hits
++            and alignment_tokens < block_size
++            and retention_interval is not None
++        )
++        if alignment_tokens % block_size != 0 and not partial_hits:
+             # The mask is block-granular, so a sub-block alignment cannot be
+             # represented exactly. This happens for hybrid offloading, where
+             # ``alignment_tokens`` is the full-attention chunk size and need not
+@@ -1364,15 +1471,28 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+             for boundary_tokens in reachable_boundaries:
+                 aligned = boundary_tokens // alignment_tokens * alignment_tokens
+                 end = aligned // block_size
+-                for j in range(max(start_block, end - need), min(end_block, end)):
++                first = end - need
++                if partial_hits:
++                    # The window ends inside a block, and needs that block too. A
++                    # prompt may go on one cell before the boundary (`TailIndex`).
++                    end = cdiv(aligned, block_size)
++                    reach = manager_config.params.sliding_window - 1 + alignment_tokens
++                    first = max(0, aligned - reach) // block_size
++                for j in range(max(start_block, first), min(end_block, end)):
+                     mask[j - start_block] = True
+ 
+         return mask
+ 
+     def _turn_window_start(self, done: int, end: int) -> int:
+-        """First block a later request needs to resume at block `end`."""
++        """First block a later request needs to resume at block `end`, or with
++        `keeps_tails` at the last hash boundary up to `done`."""
+         params = self.manager_config.params
+         assert isinstance(params, SlidingWindowManager.Params)
++        if self.keeps_tails:
++            # ... or one cell before it (`TailIndex`)
++            unit = self.block_pool.hash_block_size
++            reach = params.sliding_window - 1 + unit
++            return max(0, done // unit * unit - reach) // self.block_size
+         return max(0, end - cdiv(params.sliding_window - 1, self.block_size))
+ 
+     def cache_blocks_on_free(self, request: Request) -> None:
+@@ -1405,7 +1525,14 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         if end > len(blocks) or any(b.is_null for b in blocks[first:end]):
+             return  # part of the window is gone, and no hit could use the rest
+         for i in range(first, end):
+-            if blocks[i].block_hash is None:
++            # A block may be cached for a part only (`TailIndex`), from the time
++            # when the prompt or a turn before ended inside it.
++            cached_tokens = blocks[i].block_hash_num_tokens
++            if blocks[i].block_hash is None or (
++                self.keeps_tails
++                and cached_tokens is not None
++                and cached_tokens < (i + 1) * self.block_size
++            ):
+                 self.block_pool.cache_full_blocks(
+                     request=request,
+                     blocks=blocks,
+@@ -1415,10 +1542,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+                     kv_cache_group_id=self.kv_cache_group_id,
+                 )
+         if end:
+-            self._retire_older_windows(request, first, end, align)
++            self._retire_older_windows(request, first, end, align, done)
+ 
+     def _retire_older_windows(
+-        self, request: Request, first: int, end: int, align: int
++        self, request: Request, first: int, end: int, align: int, done: int
+     ) -> None:
+         """E112: a request leaves two windows, at its prompt's end and at blocks
+         `[first, end)`. The next turn of the conversation needs one of them, and a
+@@ -1432,19 +1559,42 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         )
+         prompt_end = (request.num_prompt_tokens - 1) // align * align // self.block_size
+         need = cdiv(params.sliding_window - 1, self.block_size)
++        prompt_first, prompt_last = max(0, prompt_end - need), prompt_end
++        if self.keeps_tails:
++            # and the block the prompt ends in, which the answer may have filled
++            prompt_end = request.num_prompt_tokens // self.block_size
++            prompt_first = self._turn_window_start(
++                request.num_prompt_tokens, prompt_end
++            )
++            prompt_last = min(prompt_end + 1, end)
+         mine = dict.fromkeys(
+             hashes[i]
+-            for a, b in ((max(0, prompt_end - need), prompt_end), (first, end))
++            for a, b in ((prompt_first, prompt_last), (first, end))
+             for i in range(a, b)
+         )
++        if self.keeps_tails and done > end * self.block_size:
++            # the block the turn ends in, under its last key
++            tail = self.req_to_blocks[request.request_id][end:][:1]
++            if tail and tail[0].block_hash is not None:
++                mine[get_block_hash(tail[0].block_hash)] = None
+         hit = self._hit_end.get(request.request_id, 0)
+         last, older = (self._turns.get(hashes[hit - 1]) if hit else None) or ({}, {})
++        group = [self.kv_cache_group_id]
+         found = (
+-            self.block_pool.get_cached_block(h, [self.kv_cache_group_id])
++            self.block_pool.get_cached_block(h, group)
+             for h in older
+             if h not in mine and h not in last
+         )
+-        self.block_pool.deprioritize_stored_blocks(b[0] for b in found if b)
++        retired = [b[0] for b in found if b]
++        if self.keeps_tails and retired:
++            # A key of an older turn may have moved into a block of this one.
++            kept = {
++                b[0].block_id
++                for h in (*mine, *last)
++                if (b := self.block_pool.get_cached_block(h, group))
++            }
++            retired = [b for b in retired if b.block_id not in kept]
++        self.block_pool.deprioritize_stored_blocks(retired)
+         for i in {prompt_end, end} - {0}:
+             self._turns[hashes[i - 1]] = (mine, last)
+             self._turns.move_to_end(hashes[i - 1])
+@@ -1587,12 +1737,20 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
+     def _turn_window_start(self, done: int, end: int) -> int:
+         # The next turn is longer than `done`; see `find_longest_cache_hit`.
+         reach = self.sliding_window_reach(self.manager_config)
++        if self.keeps_tails:  # it may go on up to two cells before (`TailIndex`)
++            reach += 2 * self.block_pool.hash_block_size
+         return min(end, max(0, done + 1 - reach) // self.block_size)
+ 
+     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+         self._num_null_prefix_blocks.pop(request_id, None)
+         return super().pop_blocks_for_free(request_id)
+ 
++    def needs_tail(self, hit: int, num_request_tokens: int) -> bool:
++        # as in `find_longest_cache_hit`
++        reach = self.sliding_window_reach(self.manager_config)
++        first_block = max(num_request_tokens - reach, 0) // self.block_size
++        return hit // self.block_size >= first_block
++
+     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
+         # Draft steps read only from the tail below the target tokens.
+         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
+@@ -1686,6 +1844,9 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
+         # KV only for a request ending within the window past it, so sparse
+         # retention keeps just the boundary tails.
+         num_retained_tokens = cls.sliding_window_reach(manager_config)
++        if manager_config.params.partial_hits:
++            # it may go on up to two cells before the boundary (`TailIndex`)
++            num_retained_tokens += 2 * alignment_tokens
+         mask = [False] * (end_block - start_block)
+         for boundary_tokens in reachable_boundaries:
+             hit_tokens = boundary_tokens // alignment_tokens * alignment_tokens

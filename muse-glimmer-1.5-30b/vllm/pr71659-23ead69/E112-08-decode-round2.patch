@@ -1,0 +1,1312 @@
+From 9c84b2bcb3228ff3fd0d2062ed585e2169fdfb74 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-08: 8-bit exchange, short head, drafter attention, room
+ for the KV pool
+
+VLLM_MEOW_GLIMMER_PACK: the block-end exchange as int8 groups of 32. VLLM_MEOW_GLIMMER_MERGE: qkv and the
+output gate in one product. VLLM_MEOW_SHORT_HEAD: verification rows from each card's best 64 logits.
+VLLM_MEOW_DRAFT_ATTN: the window attention of a DFlash block. VLLM_MEOW_DRAFT_VOCAB on a 4-bit head: the
+checkpoint's own 4-bit rows. VLLM_MEOW_COMPACT, VLLM_MEOW_PROMPT_LOGPROB_CHUNK, VLLM_MEOW_KV_MARGIN_MB: what
+sizing kept free beside the KV cache. VLLM_MEOW_SWA_TURN: the window behind the end of a finished turn stays
+cached.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-08.
+---
+ .../meow_ce_all_reduce.py                     |   3 +-
+ vllm/envs.py                                  |  25 ++
+ .../layers/meow_glimmer_fuse.py               | 112 +++++++--
+ .../quantization/online/meow_prune_nvfp4.py   |  81 +++++++
+ .../layers/quantization/utils/marlin_utils.py |   4 +
+ .../model_loader/meow_compact.py              |  51 ++++
+ vllm/model_executor/model_loader/utils.py     |   4 +
+ vllm/model_executor/models/muse_glimmer.py    |  36 ++-
+ vllm/v1/attention/backends/flash_attn.py      |  29 +++
+ vllm/v1/attention/backends/meow_draft_attn.py | 115 +++++++++
+ vllm/v1/core/kv_cache_coordinator.py          |  23 +-
+ vllm/v1/core/kv_cache_planning.py             |   6 +-
+ vllm/v1/core/single_type_kv_cache_manager.py  |  62 ++++-
+ vllm/v1/worker/extensible_kv_cache.py         |   5 +
+ vllm/v1/worker/gpu/model_runner.py            |  26 +++
+ vllm/v1/worker/gpu/sample/meow_exact_head.py  |   4 +-
+ vllm/v1/worker/gpu/sample/meow_short_head.py  | 218 ++++++++++++++++++
+ vllm/v1/worker/gpu/sample/prompt_logprob.py   |   4 +-
+ vllm/v1/worker/gpu/sample/sampler.py          |   7 +-
+ .../v1/worker/gpu/spec_decode/dflash/utils.py |  11 +
+ 20 files changed, 800 insertions(+), 26 deletions(-)
+ create mode 100644 vllm/model_executor/layers/quantization/online/meow_prune_nvfp4.py
+ create mode 100644 vllm/model_executor/model_loader/meow_compact.py
+ create mode 100644 vllm/v1/attention/backends/meow_draft_attn.py
+ create mode 100644 vllm/v1/worker/gpu/sample/meow_short_head.py
+
+diff --git a/vllm/distributed/device_communicators/meow_ce_all_reduce.py b/vllm/distributed/device_communicators/meow_ce_all_reduce.py
+index f3eae2aa6..fc15b5994 100644
+--- a/vllm/distributed/device_communicators/meow_ce_all_reduce.py
++++ b/vllm/distributed/device_communicators/meow_ce_all_reduce.py
+@@ -16,8 +16,7 @@ Per all-reduce k, slot s = k % SLOTS:
+   compute stream: out = my rows + slot s; write k to the peer's `used[s]`
+ The waits are stream operations (cuStreamWaitValue32), no SM and no host sync.
+ 
+-VLLM_MEOW_CE_AR=1 turns it on. VLLM_MEOW_CE_AR_CHECK=1 compares every result with
+-NCCL's and logs the differing elements.
++VLLM_MEOW_CE_AR=1 turns it on.
+ """
+ 
+ import ctypes
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 0d385d899..15cbc96fa 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -341,6 +341,15 @@ if TYPE_CHECKING:
+     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
+     VLLM_MEOW_ABL_VEC: str | None = None
+     VLLM_MEOW_GLIMMER_FUSE: bool = False
++    VLLM_MEOW_GLIMMER_MERGE: bool = True
++    VLLM_MEOW_GLIMMER_PACK: bool = False
++    VLLM_MEOW_COMPACT: bool = False
++    VLLM_MEOW_KV_MARGIN_MB: int = 0
++    VLLM_MEOW_PROMPT_LOGPROB_CHUNK: int = 1024
++    VLLM_MEOW_DRAFT_ATTN: bool = False
++    VLLM_MEOW_SHORT_HEAD: bool = False
++    VLLM_MEOW_SHORT_HEAD_CHECK: int = 0
++    VLLM_MEOW_GLIMMER_PACK_TEST: bool = False
+     VLLM_MEOW_DET_PROBE: str | None = None
+     VLLM_MEOW_MOE_DET_ALIGN: bool = False
+     VLLM_MEOW_MOE_FUSED: int = 0
+@@ -2371,9 +2380,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # E112: the small kernels between two matrix products of Muse Glimmer, fused
+     # (vllm/model_executor/layers/meow_glimmer_fuse.py)
+     "VLLM_MEOW_GLIMMER_FUSE": lambda: os.getenv("VLLM_MEOW_GLIMMER_FUSE", "0") == "1",
++    "VLLM_MEOW_GLIMMER_MERGE": lambda: os.getenv("VLLM_MEOW_GLIMMER_MERGE", "1")
++    == "1",
+     # E069 det probe (vllm/meow_det_probe.py): output dir of per-prefill
+     # forward records; unset = no hook. DUMP: regex of record names saved in
+     # full; MAX_TOKENS: larger forwards are not recorded.
++    "VLLM_MEOW_KV_MARGIN_MB": lambda: int(os.getenv("VLLM_MEOW_KV_MARGIN_MB", "0")),
++    "VLLM_MEOW_PROMPT_LOGPROB_CHUNK": lambda: int(
++        os.getenv("VLLM_MEOW_PROMPT_LOGPROB_CHUNK", "1024")
++    ),
++    "VLLM_MEOW_COMPACT": lambda: os.getenv("VLLM_MEOW_COMPACT", "0") == "1",
++    "VLLM_MEOW_DRAFT_ATTN": lambda: os.getenv("VLLM_MEOW_DRAFT_ATTN", "0") == "1",
++    "VLLM_MEOW_SHORT_HEAD": lambda: os.getenv("VLLM_MEOW_SHORT_HEAD", "0") == "1",
++    "VLLM_MEOW_SHORT_HEAD_CHECK": lambda: int(
++        os.getenv("VLLM_MEOW_SHORT_HEAD_CHECK", "0")
++    ),
++    "VLLM_MEOW_GLIMMER_PACK": lambda: os.getenv("VLLM_MEOW_GLIMMER_PACK", "0") == "1",
++    "VLLM_MEOW_GLIMMER_PACK_TEST": lambda: (
++        os.getenv("VLLM_MEOW_GLIMMER_PACK_TEST", "0") == "1"
++    ),
+     "VLLM_MEOW_DET_PROBE": lambda: os.getenv("VLLM_MEOW_DET_PROBE", None),
+     # E069 (fused_moe/meow_moe.py canonicalize_alignment):
+     # fixed route order in every Marlin MoE expert segment; unset = upstream.
+diff --git a/vllm/model_executor/layers/meow_glimmer_fuse.py b/vllm/model_executor/layers/meow_glimmer_fuse.py
+index 23f601e01..2439ba964 100644
+--- a/vllm/model_executor/layers/meow_glimmer_fuse.py
++++ b/vllm/model_executor/layers/meow_glimmer_fuse.py
+@@ -33,6 +33,13 @@ logger = init_logger(__name__)
+ 
+ ON = os.environ.get("VLLM_MEOW_GLIMMER_FUSE", "0") == "1"
+ EXCHANGE = os.environ.get("VLLM_MEOW_GLIMMER_FUSE_AR", "1") == "1"
++MERGE = os.environ.get("VLLM_MEOW_GLIMMER_MERGE", "1") == "1"  # qkv and the output gate in one product
++# 8-bit exchange: groups of UNIT elements as int8 times a bf16 unit (max / 127), 53% of the bytes. Both cards add
++# the two decoded partial sums, so they stay equal. VLLM_MEOW_GLIMMER_PACK_TEST=1 puts the same rounding into
++# prompt steps too, which keep the exact all-reduce otherwise: there the prompt's log-probabilities show its cost.
++PACK = os.environ.get("VLLM_MEOW_GLIMMER_PACK", "0") == "1"
++PACK_TEST = os.environ.get("VLLM_MEOW_GLIMMER_PACK_TEST", "0") == "1"
++UNIT = 32
+ MAX_ROWS = 32
+ STAGES = 3
+ SPIN_MAX = 1 << 24
+@@ -53,7 +60,7 @@ def _block_end_kernel(
+     local_ptr, peer_ptr, state_ptr, rank, stride_part, stride_h,
+     N: tl.constexpr, BLOCK: tl.constexpr, EPS_POST: tl.constexpr, EPS_NEXT: tl.constexpr,
+     NEXT_PLUS_ONE: tl.constexpr, SITES: tl.constexpr, EXCHANGE: tl.constexpr,
+-    MAX_ROWS: tl.constexpr, STAGES: tl.constexpr, SPIN_MAX: tl.constexpr,
++    MAX_ROWS: tl.constexpr, STAGES: tl.constexpr, SPIN_MAX: tl.constexpr, PACK: tl.constexpr, UNIT: tl.constexpr,
+ ):
+     TILES: tl.constexpr = triton.next_power_of_2(triton.cdiv(N, BLOCK))
+     SEC: tl.constexpr = MAX_ROWS * N
+@@ -61,7 +68,21 @@ def _block_end_kernel(
+     cols = tl.arange(0, TILES)[:, None] * BLOCK + tl.arange(0, BLOCK)[None, :]
+     inside = cols < N
+     part = tl.load(part_ptr + row * stride_part + cols, mask=inside, other=0.0)
+-    if EXCHANGE:
++    if PACK:
++        GROUPS: tl.constexpr = BLOCK // UNIT
++        stage = tl.load(state_ptr + row)
++        base = stage.to(tl.int64) * (2 * SEC) + row * N
++        x = tl.reshape(part.to(tl.float32), (TILES, GROUPS, UNIT))
++        unit = tl.maximum(tl.max(tl.abs(x), axis=2) * (1.0 / 127.0), 1e-30).to(tl.bfloat16)
++        ucols = tl.arange(0, TILES)[:, None] * GROUPS + tl.arange(0, GROUPS)[None, :]
++        uinside = ucols < N // UNIT
++        step = unit.to(tl.float32)[:, :, None]
++        codes = tl.minimum(tl.maximum(tl.floor(x / step + 0.5), -127.0), 127.0)
++        own = tl.reshape(codes * step, (TILES, BLOCK))  # as the peer reads it: both cards add the same two numbers
++        there = peer_ptr + base + rank * SEC
++        tl.store(there.to(tl.pointer_type(tl.int8)) + cols, tl.reshape(codes.to(tl.int8), (TILES, BLOCK)), mask=inside, cache_modifier=".wt")
++        tl.store(there + N // 2 + ucols, unit, mask=uinside, cache_modifier=".wt")
++    elif EXCHANGE:
+         # independent loads first, so that their latency overlaps the exchange
+         stage = tl.load(state_ptr + row)
+         bits = part.to(tl.int16, bitcast=True)
+@@ -73,24 +94,38 @@ def _block_end_kernel(
+     w_next = tl.load(w_next_ptr + cols, mask=inside, other=0.0).to(tl.float32)
+     if NEXT_PLUS_ONE:
+         w_next = w_next + 1.0
+-    if EXCHANGE:
++    if PACK:
++        here = local_ptr + base + (1 - rank) * SEC
++        got = tl.load(here.to(tl.pointer_type(tl.int8)) + cols, mask=inside, other=0, volatile=True)
++        gunit = tl.load(here + N // 2 + ucols, mask=uinside, other=1.0, volatile=True)
++        spins = 0
++        while (tl.sum(tl.sum((got == -128).to(tl.int32), axis=1), axis=0)
++               + tl.sum(tl.sum((gunit.to(tl.int16, bitcast=True) == -32640).to(tl.int32), axis=1), axis=0) > 0) & (spins < SPIN_MAX):
++            got = tl.load(here.to(tl.pointer_type(tl.int8)) + cols, mask=inside, other=0, volatile=True)
++            gunit = tl.load(here + N // 2 + ucols, mask=uinside, other=1.0, volatile=True)
++            spins += 1
++        got = tl.reshape(tl.reshape(got, (TILES, GROUPS, UNIT)).to(tl.float32) * gunit.to(tl.float32)[:, :, None], (TILES, BLOCK))
++        s = own + got
++    elif EXCHANGE:
+         mine = local_ptr + base + (1 - rank) * SEC + cols
+         got = tl.load(mine, mask=inside, other=0.0, volatile=True)
+         spins = 0
+         while (tl.sum(tl.sum(((got.to(tl.int16, bitcast=True) == 0) & inside).to(tl.int32), axis=1), axis=0) > 0) & (spins < SPIN_MAX):
+             got = tl.load(mine, mask=inside, other=0.0, volatile=True)
+             spins += 1
+-        part = _bf16_add(part, got)
+-    s = part.to(tl.float32)
++        s = _bf16_add(part, got).to(tl.float32)
++    else:
++        s = part.to(tl.float32)
+     if SITES > 0:
+         a = tl.abs(tl.load(code_ptr + row))
+         pick = (a / 4.0).to(tl.int32)  # strength, 0 to 2; a value of 4 k + a would read the k-th set of a file with several
+         a = a - 4.0 * pick.to(tl.float32)
+         at = (pick * SITES + site).to(tl.int64)
+         a = a * tl.load(w_ptr + at)
+-        d = tl.load(r_ptr + at * N + cols, mask=inside, other=0.0)
+-        dot = tl.sum(tl.sum(d * s, axis=1), axis=0)
+-        s = tl.where(a != 0.0, (s - (a * dot) * d).to(tl.bfloat16).to(tl.float32), s)
++        if a != 0.0:  # other rows skip the direction's load
++            d = tl.load(r_ptr + at * N + cols, mask=inside, other=0.0)
++            dot = tl.sum(tl.sum(d * s, axis=1), axis=0)
++            s = (s - (a * dot) * d).to(tl.bfloat16).to(tl.float32)
+     r = tl.rsqrt(tl.sum(tl.sum(s * s, axis=1), axis=0) / N + EPS_POST)
+     out = (h.to(tl.float32) + (s * r * w_post).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+     tl.store(h_out_ptr + row * N + cols, out, mask=inside)
+@@ -99,7 +134,12 @@ def _block_end_kernel(
+     tl.store(x_out_ptr + row * N + cols, (y * r * w_next).to(tl.bfloat16), mask=inside)
+     if EXCHANGE:
+         last = ((stage + STAGES - 1) % STAGES).to(tl.int64) * (2 * SEC) + row * N
+-        tl.store(local_ptr + last + (1 - rank) * SEC + cols, tl.zeros((TILES, BLOCK), tl.bfloat16), mask=inside)
++        if PACK:  # every byte 0x80 = not arrived: no code and no unit has these bits
++            used = local_ptr + last + (1 - rank) * SEC
++            tl.store(used.to(tl.pointer_type(tl.int8)) + cols, tl.full((TILES, BLOCK), -128, tl.int8), mask=inside)
++            tl.store((used + N // 2).to(tl.pointer_type(tl.int16)) + ucols, tl.full((TILES, GROUPS), -32640, tl.int16), mask=uinside)
++        else:
++            tl.store(local_ptr + last + (1 - rank) * SEC + cols, tl.zeros((TILES, BLOCK), tl.bfloat16), mask=inside)
+         tl.store(state_ptr + row, (stage + 1) % STAGES)
+         if spins >= SPIN_MAX:  # a lost peer gives a wrong row and a count, not a hang
+             tl.atomic_add(state_ptr + MAX_ROWS, 1, sem="relaxed", scope="gpu")
+@@ -167,10 +207,17 @@ def block_end(part, h, w_post, w_next, eps_post, eps_next, plus_one, R=None, W=N
+         ws["local"] if exchange else h_out, ws["peer"] if exchange else h_out, ws["state"] if exchange else None,
+         ws["rank"] if exchange else 0, part.stride(0), h.stride(0),
+         N=n, BLOCK=512, EPS_POST=eps_post, EPS_NEXT=eps_next, NEXT_PLUS_ONE=plus_one, SITES=R.shape[1] if abl else 0, EXCHANGE=exchange,
+-        MAX_ROWS=MAX_ROWS, STAGES=STAGES, SPIN_MAX=SPIN_MAX, num_warps=8)
++        MAX_ROWS=MAX_ROWS, STAGES=STAGES, SPIN_MAX=SPIN_MAX, PACK=exchange and PACK, UNIT=UNIT, num_warps=8)
+     return h_out, x_out
+ 
+ 
++def packed(part: torch.Tensor) -> torch.Tensor:
++    """What the packed exchange makes of a partial sum (fp32), for checks."""
++    x = part.float().reshape(-1, part.shape[1] // UNIT, UNIT)
++    unit = (x.abs().amax(-1) * (1.0 / 127.0)).clamp_min(1e-30).to(torch.bfloat16).float()[..., None]
++    return ((x / unit + 0.5).floor().clamp(-127, 127) * unit).reshape(part.shape)
++
++
+ def setup(group, device: torch.device, rank: int, n: int) -> bool:
+     """Collective over `group` (a CPU process group of the two TP ranks): IPC buffers, then exchanges checked
+     against the sum both ranks can compute. A failed check leaves the separate all-reduce in place."""
+@@ -181,7 +228,7 @@ def setup(group, device: torch.device, rank: int, n: int) -> bool:
+     size = STAGES * 2 * MAX_ROWS * n
+     ptrs = CustomAllreduce.create_shared_buffer(size * 2, group=group)
+     local, peer = _as_tensor(ptrs[rank], size, device), _as_tensor(ptrs[1 - rank], size, device)
+-    local.zero_()
++    local.view(torch.uint8).fill_(0x80 if PACK else 0)
+     torch.cuda.synchronize(device)
+     dist.barrier(group=group)
+     _ws[device.index] = dict(local=local, peer=peer, rank=rank, ptrs=ptrs,
+@@ -194,9 +241,16 @@ def setup(group, device: torch.device, rank: int, n: int) -> bool:
+             p[0, :7] = 0.0
+             p[0, 7:9] = -0.0
+         h = torch.randn(m, n, generator=g).to(torch.bfloat16).to(device)
+-        ref = block_end(parts[0].to(device) + parts[1].to(device), h, *w, 1e-8, 1e-5, True)
++        both = [p.to(device) for p in parts]
++        ref = block_end(packed(both[0]) + packed(both[1]) if PACK else both[0] + both[1], h, *w, 1e-8, 1e-5, True)
+         got = block_end(parts[rank].to(device), h, *w, 1e-8, 1e-5, True, exchange=True)
+-        ok = ok and all(torch.equal(x, y) for x, y in zip(ref, got))
++        if PACK:  # the division may round a code the other way here; the two cards must agree to the bit
++            ok = ok and all((x == y).float().mean() > 0.999 for x, y in zip(ref, got))
++            sums = [None, None]
++            dist.all_gather_object(sums, [x.view(torch.int16).long().mul(torch.arange(1, n + 1, device=device)).sum().item() for x in got], group=group)
++            ok = ok and sums[0] == sums[1]
++        else:
++            ok = ok and all(torch.equal(x, y) for x, y in zip(ref, got))
+     ok = ok and int(_ws[device.index]["state"][MAX_ROWS]) == 0
+     flags = [None, None]
+     dist.all_gather_object(flags, bool(ok), group=group)
+@@ -204,7 +258,7 @@ def setup(group, device: torch.device, rank: int, n: int) -> bool:
+         logger.warning("E112 block end: the exchange check failed (%s); separate all-reduce", flags)
+         _ws[device.index] = None
+         return False
+-    logger.info("E112 block end: exchange fused for up to %d rows of %d, rank %d", MAX_ROWS, n, rank)
++    logger.info("E112 block end: exchange fused for up to %d rows of %d, %s, rank %d", MAX_ROWS, n, "8 bits" if PACK else "bf16", rank)
+     return True
+ 
+ 
+@@ -225,6 +279,8 @@ def _end_op(part: torch.Tensor, h: torch.Tensor, w_post: torch.Tensor, w_next: t
+         setup(group.cpu_group, part.device, group.rank_in_group, part.shape[1])
+     fused = EXCHANGE and not split and part.shape[0] <= MAX_ROWS and _ws.get(index) is not None
+     if not fused:
++        if PACK_TEST:
++            part = packed(part).to(part.dtype)
+         part = group.all_reduce(part)
+     return block_end(part, h, w_post, w_next, eps_post, eps_next, plus_one, R, W, code, site, exchange=fused)
+ 
+@@ -255,5 +311,33 @@ def _qkv_fake(qkv: torch.Tensor, positions: torch.Tensor, table: torch.Tensor |
+     return qkv.new_empty((m, nq * d)), qkv.new_empty((m, nk * d)), qkv.new_empty((m, nk * d))
+ 
+ 
++def merge_columns(first, second) -> torch.Tensor | None:
++    """Puts the second layer's NVFP4 Marlin pack beside the first's (both N are whole 64-column tiles, the unit of
++    the pack and of the scale permutation) and drops it there. Returns second / first global scale: the product's
++    columns of the second layer come out under the first one's scale. None = not two such packs, nothing changed."""
++    for x in (first, second):
++        if (getattr(x, "weight_global_scale", None) is None or x.weight_scale.dtype != torch.float8_e4m3fn
++                or x.weight.dtype != torch.int32 or x.output_size_per_partition % 64 or x.bias is not None
++                or x.weight.shape[1] != 2 * x.output_size_per_partition):
++            return None
++    if not MERGE or first.weight.shape[0] != second.weight.shape[0]:
++        return None
++    ratio = (second.weight_global_scale / first.weight_global_scale).float().reshape(1)
++    for name in ("weight", "weight_scale"):
++        both = torch.cat((getattr(first, name).data, getattr(second, name).data), dim=1)
++        getattr(second, name).data = both.new_empty(0)
++        getattr(first, name).data = both
++    torch.cuda.empty_cache()  # the holes of the two old packs do not fit the next layer's new one
++    return ratio
++
++
++def merged_product(x, layer) -> torch.Tensor:
++    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import apply_fp4_marlin_linear
++
++    return apply_fp4_marlin_linear(
++        input=x, weight=layer.weight, weight_scale=layer.weight_scale, weight_global_scale=layer.weight_global_scale,
++        workspace=getattr(layer, "workspace", None), size_n=layer.weight.shape[1] // 2, size_k=layer.weight.shape[0] * 16)
++
++
+ direct_register_custom_op("meow_glimmer_end", _end_op, fake_impl=_end_fake)
+ direct_register_custom_op("meow_glimmer_qkv", _qkv_op, fake_impl=_qkv_fake)
+diff --git a/vllm/model_executor/layers/quantization/online/meow_prune_nvfp4.py b/vllm/model_executor/layers/quantization/online/meow_prune_nvfp4.py
+new file mode 100644
+index 000000000..ce37ad166
+--- /dev/null
++++ b/vllm/model_executor/layers/quantization/online/meow_prune_nvfp4.py
+@@ -0,0 +1,81 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E112: a pruned draft head (meow_prune, VLLM_MEOW_DRAFT_VOCAB) for a target whose lm_head is
++itself NVFP4.
++
++meow_prune takes the kept rows from a bf16 head and quantizes them again. Here the checkpoint already holds 4-bit rows with
++their own scales, one set per token, so each card reads its share of the kept rows from the file and packs them as they
++are: the pruned head's logits are the target head's own logits for those tokens, up to the rounding of the sum.
++"""
++
++import json
++from pathlib import Path
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++
++class PackedNvfp4Head:
++    """The quant method of the pruned head: one Marlin product."""
++
++    def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
++        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import apply_fp4_marlin_linear
++
++        return apply_fp4_marlin_linear(
++            input=x, weight=layer.weight, weight_scale=layer.weight_scale, weight_global_scale=layer.weight_global_scale,
++            workspace=None, size_n=layer.output_size_per_partition, size_k=layer.input_size_per_partition, bias=bias)
++
++
++def packed(weight: torch.Tensor, scale: torch.Tensor, global_scale: torch.Tensor, dtype: torch.dtype, device) -> torch.nn.Module:
++    """Rows of an NVFP4 head (uint8 [n, k / 2], E4M3 [n, k / 16], one float) as a packed layer."""
++    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import prepare_fp4_layer_for_marlin
++
++    m = torch.nn.Module()
++    m.output_size_per_partition, m.input_size_per_partition, m.params_dtype, m.bias = len(weight), 2 * weight.shape[1], dtype, None
++    for name, t in (("weight", weight.contiguous()), ("weight_scale", scale.to(dtype)), ("weight_global_scale", global_scale.float().max())):
++        setattr(m, name, torch.nn.Parameter(t.to(device), requires_grad=False))
++    prepare_fp4_layer_for_marlin(m)
++    return m
++
++
++def read_rows(model_dir: str, rows: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    from safetensors import safe_open
++
++    d = Path(model_dir)
++    files = json.loads((d / "model.safetensors.index.json").read_text())["weight_map"]
++
++    def get(name):
++        with safe_open(str(d / files[name]), "pt") as f:
++            return f.get_tensor(name)
++
++    w, s, g = get("lm_head.weight"), get("lm_head.weight_scale"), get("lm_head.weight_scale_2")
++    if w.dtype != torch.uint8 or s.dtype != torch.float8_e4m3fn or s.shape[1] * 8 != w.shape[1]:
++        raise ValueError(f"lm_head is not NVFP4 rows: {w.dtype} {tuple(w.shape)}, scales {s.dtype} {tuple(s.shape)}")
++    if rows is not None:
++        w, s = w[rows], s.view(torch.uint8)[rows].view(torch.float8_e4m3fn)
++    return w, s, g
++
++
++def pruned_head(lm_head, model_dir: str) -> torch.nn.Module:
++    from vllm.model_executor.layers.quantization.online import meow_prune
++    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
++
++    tp, rank = lm_head.tp_size, lm_head.tp_rank
++    keep, per = meow_prune.plan(meow_prune.load_ids(), tp)
++    mine = torch.tensor(keep[rank * per : (rank + 1) * per], dtype=torch.int64)
++    device, dtype = lm_head.weight.device, torch.bfloat16
++    pack = packed(*read_rows(model_dir, mine), dtype, device)
++    with torch.device("meta"):
++        head = ParallelLMHead(per * tp, lm_head.embedding_dim, params_dtype=dtype, org_num_embeddings=per * tp, prefix=lm_head.prefix)
++    assert head.output_size_per_partition == per and head.input_size_per_partition == pack.input_size_per_partition
++    for name in ("weight", "weight_scale", "weight_global_scale"):
++        if name in head._parameters:
++            del head._parameters[name]
++        setattr(head, name, getattr(pack, name))
++    head.quant_method = PackedNvfp4Head()
++    head.meow_prune_map = mine.to(device)
++    logger.info("E112 pruned draft head: %d of %d tokens, %d per card, the checkpoint's own 4-bit rows", per * tp,
++                lm_head.org_vocab_size, per)
++    return head
+diff --git a/vllm/model_executor/layers/quantization/utils/marlin_utils.py b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
+index 29fd43b37..05712a8a6 100644
+--- a/vllm/model_executor/layers/quantization/utils/marlin_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
+@@ -231,6 +231,10 @@ def marlin_padded_nk(size_n: int, size_k: int, group_size: int = -1) -> tuple[in
+     zero-padded scales/zero-points (INT).
+     """
+     group = group_size if group_size > 0 else 1
++    if size_n >= 65536 and os.environ.get("VLLM_MEOW_MARLIN_G15"):
++        # E112: an output head on our launch plans; 64-column tiles, all that
++        # fit its odd width, take 1.2 times as long as 128 or 256 columns
++        return round_up(size_n, 256), round_up(size_k, math.lcm(128, group))
+     candidates = (
+         (round_up(size_n, 64), round_up(size_k, math.lcm(128, group))),
+         (round_up(size_n, 128), round_up(size_k, math.lcm(64, group))),
+diff --git a/vllm/model_executor/model_loader/meow_compact.py b/vllm/model_executor/model_loader/meow_compact.py
+new file mode 100644
+index 000000000..c648ed603
+--- /dev/null
++++ b/vllm/model_executor/model_loader/meow_compact.py
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E112 VLLM_MEOW_COMPACT=1: loaded weights side by side on the card.
++
++Repacking a 4-bit layer frees its loaded tensors after the packed ones exist, and merging two packs frees both after the
++third exists. The holes stay in the allocator's segment, shorter than the next layer's tensors and not on whole 2 MiB
++pages, so the KV cache cannot have them: 0.2 to 0.7 GiB per card on Glimmer 1.5 30B, another amount at every start. Once
++the model is processed, every tensor that owns its storage goes to the host, the allocator returns its pages, and the
++tensors come back in the order of the model.
++"""
++
++import itertools
++import os
++import time
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++ON = os.environ.get("VLLM_MEOW_COMPACT", "0") == "1"
++SMALL = 1 << 16  # bytes: below this a tensor lies in the allocator's small pool
++
++
++def compact(model: torch.nn.Module) -> None:
++    if not torch.cuda.is_available():
++        return
++    owners: dict[int, list[torch.Tensor]] = {}
++    for t in itertools.chain(model.parameters(), model.buffers()):
++        if t.is_cuda and t.numel():
++            owners.setdefault(t.untyped_storage().data_ptr(), []).append(t)
++    todo = [
++        ts[0]
++        for ts in owners.values()
++        if len(ts) == 1 and ts[0].is_contiguous() and ts[0].nbytes >= SMALL and ts[0].untyped_storage().nbytes() == ts[0].nbytes
++    ]
++    if not todo:
++        return
++    start, before = time.time(), torch.cuda.memory_reserved()
++    device = todo[0].device
++    for t in todo:
++        t.data = t.data.cpu()
++    torch.cuda.synchronize()
++    torch.cuda.empty_cache()
++    for t in todo:
++        t.data = t.data.to(device)
++    torch.cuda.synchronize()
++    logger.info(
++        "E112 weights side by side: %d tensors, %.2f GiB; reserved %.2f -> %.2f GiB, allocated %.2f, %.1f s",
++        len(todo), sum(t.nbytes for t in todo) / 2**30, before / 2**30, torch.cuda.memory_reserved() / 2**30,
++        torch.cuda.memory_allocated() / 2**30, time.time() - start)
+diff --git a/vllm/model_executor/model_loader/utils.py b/vllm/model_executor/model_loader/utils.py
+index 5b01f954c..2f8910b22 100644
+--- a/vllm/model_executor/model_loader/utils.py
++++ b/vllm/model_executor/model_loader/utils.py
+@@ -215,6 +215,10 @@ def process_weights_after_loading(
+             release_device_memory_under_pressure(target_device)
+ 
+     finalize_model_weights(model, target_device)
++    from vllm.model_executor.model_loader import meow_compact
++
++    if meow_compact.ON:
++        meow_compact.compact(model)
+ 
+ 
+ @contextmanager
+diff --git a/vllm/model_executor/models/muse_glimmer.py b/vllm/model_executor/models/muse_glimmer.py
+index ba3528e4c..56e4388ee 100644
+--- a/vllm/model_executor/models/muse_glimmer.py
++++ b/vllm/model_executor/models/muse_glimmer.py
+@@ -1507,13 +1507,30 @@ class MuseGlimmerAttention(nn.Module):
+             per_layer_sliding_window=sliding_window,
+             prefix=f"{prefix}.attn",
+         )
++        # the output gate's share of the merged product times this = the gate's input
++        self.register_buffer("meow_gate_ratio", torch.ones(1), persistent=False)
++        self.meow_merged = False
++
++    def process_weights_after_loading(self) -> None:
++        """E112: one product for qkv and the output gate, which read the same
++        input: their NVFP4 packs side by side under the qkv global scale."""
++        if _meow_fuse.ON and not self.meow_merged:
++            ratio = _meow_fuse.merge_columns(self.qkv_proj, self.output_gate_proj)
++            if ratio is not None:
++                self.meow_gate_ratio = ratio
++                self.meow_merged = True
+ 
+     def forward(
+         self,
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+     ) -> torch.Tensor:
+-        qkv, _ = self.qkv_proj(hidden_states)
++        if self.meow_merged:
++            both = _meow_fuse.merged_product(hidden_states, self.qkv_proj)
++            width = self.q_size + 2 * self.kv_size
++            qkv, gate = both[:, :width], both[:, width:]
++        else:
++            qkv, _ = self.qkv_proj(hidden_states)
+         if _meow_fuse.ON:
+             q, k, v = torch.ops.vllm.meow_glimmer_qkv(
+                 qkv,
+@@ -1542,8 +1559,12 @@ class MuseGlimmerAttention(nn.Module):
+         attn_output = self.attn(q, k, v)
+ 
+         # Gate reads the layer input hidden states (not the attn output).
+-        gate, _ = self.output_gate_proj(hidden_states)
+-        attn_output = torch.sigmoid(gate) * attn_output
++        if self.meow_merged:
++            gate = torch.sigmoid(gate.float() * self.meow_gate_ratio).to(gate.dtype)
++        else:
++            gate, _ = self.output_gate_proj(hidden_states)
++            gate = torch.sigmoid(gate)
++        attn_output = gate * attn_output
+ 
+         output, _ = self.o_proj(attn_output)
+         return output
+@@ -2005,6 +2026,15 @@ class MuseGlimmerForCausalLM(
+             logits = cap * torch.tanh(logits / cap)
+         return logits
+ 
++    def meow_short_head(self):
++        """compute_logits in parts, for meow_short_head: head, processor, scale, cap."""
++        return (
++            self.lm_head,
++            self.logits_processor,
++            self.output_multiplier,
++            self.final_logit_softcapping,
++        )
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         loader = AutoWeightsLoader(self)
+         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+diff --git a/vllm/v1/attention/backends/flash_attn.py b/vllm/v1/attention/backends/flash_attn.py
+index f2a7eaccb..36d359b79 100755
+--- a/vllm/v1/attention/backends/flash_attn.py
++++ b/vllm/v1/attention/backends/flash_attn.py
+@@ -21,6 +21,7 @@ from vllm.utils.torch_utils import (
+     PIN_MEMORY,
+     canonicalize_singleton_dim_strides,
+ )
++from vllm.v1.attention.backends import meow_draft_attn as _meow_draft_attn
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+     AttentionImpl,
+@@ -1493,6 +1494,34 @@ class FlashAttentionImpl(AttentionImpl):
+                 )
+                 causal = not has_window
+ 
++            if (
++                _meow_draft_attn.ON
++                and rswa_mask_mod_fn is None
++                and mm_mask_mod is None
++                and self.sinks is None
++                and self.alibi_slopes is None
++                and not self.logits_soft_cap
++                and _meow_draft_attn.usable(
++                    query[:num_actual_tokens],
++                    kv_cache,
++                    seqused_k,
++                    query.shape[0],
++                    sliding_window_size,
++                    causal,
++                )
++            ):
++                # E112: the window attention of a drafter block.
++                _meow_draft_attn.run(
++                    query[:num_actual_tokens],
++                    kv_cache,
++                    block_table,
++                    seqused_k,
++                    output[:num_actual_tokens],
++                    sliding_window_size[0],
++                    self.scale,
++                )
++                return output
++
+             _FA4_DENSE_ATTENTION_KERNEL(
+                 q=query[:num_actual_tokens],
+                 k=key_cache,
+diff --git a/vllm/v1/attention/backends/meow_draft_attn.py b/vllm/v1/attention/backends/meow_draft_attn.py
+new file mode 100644
+index 000000000..47c5ad029
+--- /dev/null
++++ b/vllm/v1/attention/backends/meow_draft_attn.py
+@@ -0,0 +1,115 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E112 VLLM_MEOW_DRAFT_ATTN=1: the window attention of a DFlash drafter block.
++
++Each request brings the same few rows R (its draft block), which see the last `left` tokens before them and each other
++(not causal); key and value of a token lie side by side in paged bf16 blocks; Q query heads share one KV head. FlashAttention
++2 serves this with a tile of 64 queries and 128 tokens, kept busy by 16 real queries at 8 requests x 4 rows: 147-158 us a
++layer, where reading the window takes 38 us. Here one program takes all rows and query heads of one request and KV head
++against one share of the window (8 shares up to 4 requests, 4 above), and a second kernel joins the shares: 49 us at 8
++requests x 4 rows, 26 us at 1 x 16 (GPU2, FlashAttention there 210 and 106), same error against fp64 math.
++
++The grid depends on the number of requests and rows only, which a CUDA graph fixes; the lengths are read on the GPU. A
++request of length 0 (graph padding) gives zeros.
++"""
++
++import os
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++ON = os.environ.get("VLLM_MEOW_DRAFT_ATTN", "0") == "1"
++STEP = 64
++
++
++@triton.jit
++def _share_kernel(
++    q_ptr, kv_ptr, table_ptr, lens_ptr, part_ptr, table_stride, stride_page, stride_head, stride_tok, left, sm_scale,
++    ROWS: tl.constexpr, QH: tl.constexpr, HEADS: tl.constexpr, R: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
++    STEP: tl.constexpr, SPLITS: tl.constexpr,
++):
++    req = tl.program_id(0)
++    kvh = tl.program_id(1)
++    share = tl.program_id(2)
++    length = tl.load(lens_ptr + req).to(tl.int32)
++    m = tl.arange(0, R)
++    row = m // QH
++    real = m < ROWS * QH
++    cols = tl.arange(0, D)
++    pos = length - ROWS + row  # position of each query's row
++    first = tl.maximum(length - ROWS - left, 0) // STEP
++    tiles = (length + STEP - 1) // STEP - first
++    per = (tiles + SPLITS - 1) // SPLITS
++    begin = first + share * per
++    end = tl.minimum(begin + per, first + tiles)
++    heads = HEADS * QH
++    q = tl.load(q_ptr + ((req * ROWS + row) * heads + kvh * QH + m % QH)[:, None] * D + cols[None, :], mask=real[:, None], other=0.0)
++    top = tl.full([R], -1e30, tl.float32)
++    low = tl.zeros([R], tl.float32)
++    acc = tl.zeros([R, D], tl.float32)
++    n = tl.arange(0, STEP)
++    cell = n[:, None] * stride_tok + cols[None, :]
++    base = kv_ptr + kvh * stride_head
++    for t in tl.range(begin, end):
++        at = t * STEP
++        page = tl.load(table_ptr + req * table_stride + at // PAGE).to(tl.int64)
++        here = base + page * stride_page + (at % PAGE) * stride_tok
++        k = tl.load(here + cell)
++        s = tl.dot(q, tl.trans(k)) * sm_scale
++        seen = (at + n[None, :] < length) & (at + n[None, :] >= (pos - left)[:, None])
++        s = tl.where(seen, s, float("-inf"))
++        new = tl.maximum(top, tl.max(s, axis=1))
++        p = tl.exp2(s - new[:, None])
++        fade = tl.exp2(top - new)
++        low = low * fade + tl.sum(p, axis=1)
++        v = tl.load(here + D + cell)
++        acc = tl.dot(p.to(tl.bfloat16), v, acc * fade[:, None])
++        top = new
++    slot = ((req * ROWS + row) * heads + kvh * QH + m % QH) * SPLITS + share
++    out = part_ptr + slot[:, None] * (D + 2)
++    tl.store(out + cols[None, :], acc, mask=real[:, None])
++    tl.store(part_ptr + slot * (D + 2) + D, top, mask=real)
++    tl.store(part_ptr + slot * (D + 2) + D + 1, low, mask=real)
++
++
++@triton.jit
++def _join_kernel(part_ptr, out_ptr, D: tl.constexpr, SPLITS: tl.constexpr, NQ: tl.constexpr):
++    first = tl.program_id(0) * NQ
++    i = first + tl.arange(0, NQ)
++    s = tl.arange(0, SPLITS)
++    cols = tl.arange(0, D)
++    base = part_ptr + (i[:, None] * SPLITS + s[None, :]) * (D + 2)
++    top = tl.load(base + D)
++    low = tl.load(base + D + 1)
++    best = tl.max(top, axis=1)
++    w = tl.exp2(top - best[:, None])
++    total = tl.sum(w * low, axis=1)
++    x = tl.load(base[:, :, None] + cols[None, None, :])
++    y = tl.sum(x * w[:, :, None], axis=1) / tl.maximum(total, 1e-30)[:, None]
++    tl.store(out_ptr + i[:, None] * D + cols[None, :], y.to(tl.bfloat16))
++
++
++def run(q: torch.Tensor, kv: torch.Tensor, table: torch.Tensor, lens: torch.Tensor, out: torch.Tensor, left: int,
++        scale: float, splits: int = 0, step: int = STEP, num_warps: int = 4) -> None:
++    """q [rows, heads, d] bf16; kv [blocks, kv heads, page, 2 d] bf16; table [requests, blocks]; lens [requests], with the
++    block's own rows; out [rows, heads * d] or [rows, heads, d]."""
++    rows, heads, d = q.shape
++    reqs, kvh, page = lens.shape[0], kv.shape[1], kv.shape[2]
++    per, qh = rows // reqs, heads // kvh
++    splits = splits or (4 if reqs > 4 else 8)
++    part = torch.empty(rows * heads * splits, d + 2, dtype=torch.float32, device=q.device)
++    _share_kernel[(reqs, kvh, splits)](
++        q, kv, table, lens, part, table.stride(0), kv.stride(0), kv.stride(1), kv.stride(2), left, scale * 1.4426950408889634,
++        ROWS=per, QH=qh, HEADS=kvh, R=max(triton.next_power_of_2(per * qh), 16), D=d, PAGE=page, STEP=step, SPLITS=splits,
++        num_warps=num_warps)
++    _join_kernel[(rows * heads // 16,)](part, out, D=d, SPLITS=splits, NQ=16, num_warps=4)
++
++
++def usable(q, kv, lens, rows_given: int, window, causal) -> bool:
++    """One answer per graph: the same rows for every request, a symmetric window, plain bf16."""
++    if not ON or causal is not False or window is None or window[0] < 0 or q.dtype != torch.bfloat16 or kv.dtype != q.dtype:
++        return False
++    reqs = lens.shape[0]
++    rows, heads, d = q.shape
++    return (rows == rows_given and rows % reqs == 0 and rows // reqs <= 16 and window[1] >= rows // reqs - 1 and heads % kv.shape[1] == 0
++            and kv.shape[-1] == 2 * d and kv.stride(-1) == 1 and kv.shape[2] % STEP == 0 and q.is_contiguous())
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index e41728cc9..ebfaa60fb 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -23,7 +23,7 @@ from vllm.v1.kv_cache_interface import (
+     get_reusable_prefix_length,
+     prefix_lookup_groups,
+ )
+-from vllm.v1.request import Request
++from vllm.v1.request import Request, RequestStatus
+ 
+ 
+ def _validate_prefix_cache_retention_interval(
+@@ -131,6 +131,11 @@ class KVCacheCoordinator(ABC):
+             )
+             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
+         )
++        # E112: SlidingWindowManager.Params.turn_tokens
++        self._keep_turn_end = any(
++            getattr(manager.manager_config.params, "turn_tokens", 0)
++            for manager in self.single_type_managers
++        )
+         self.group_block_sizes = tuple(
+             manager.block_size for manager in self.single_type_managers
+         )
+@@ -362,6 +367,20 @@ class KVCacheCoordinator(ABC):
+             manager.reset_prefix_cache()
+         return True
+ 
++    def _cache_last_step(self, request: Request) -> None:
++        """E112: cache what the request's last step computed. No allocation
++        follows it, so a block that this step filled would stay out of the cache
++        and the next turn would resume before the end of this turn's output."""
++        if self._keep_turn_end and request.status in (
++            RequestStatus.FINISHED_STOPPED,
++            RequestStatus.FINISHED_LENGTH_CAPPED,
++            RequestStatus.FINISHED_REPETITION,
++        ):
++            self.cache_blocks(
++                request,
++                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
++            )
++
+     def free(self, request: Request) -> None:
+         """Free the blocks for the request.
+ 
+@@ -369,6 +388,7 @@ class KVCacheCoordinator(ABC):
+             request: The request.
+ 
+         """
++        self._cache_last_step(request)
+         for manager in self.single_type_managers:
+             manager.cache_blocks_on_free(request)
+             manager.free(request.request_id)
+@@ -388,6 +408,7 @@ class KVCacheCoordinator(ABC):
+ 
+         """
+         blocks: list[KVCacheBlock] = []
++        self._cache_last_step(request)
+         for manager in self.single_type_managers:
+             manager.cache_blocks_on_free(request)
+             blocks.extend(manager.pop_blocks_for_free(request.request_id))
+diff --git a/vllm/v1/core/kv_cache_planning.py b/vllm/v1/core/kv_cache_planning.py
+index 893bae81f..02218f875 100644
+--- a/vllm/v1/core/kv_cache_planning.py
++++ b/vllm/v1/core/kv_cache_planning.py
+@@ -3,6 +3,7 @@
+ """KV cache planning: grouping, sizing, and memory-fit logic."""
+ 
+ import math
++import os
+ from collections import defaultdict
+ from collections.abc import Sequence
+ from dataclasses import replace
+@@ -1551,13 +1552,16 @@ def get_global_kv_cache_groups(
+     # When speculating with more than 1 speculative module (e.g. multi-layered MTP)
+     # tag every sliding window with how many extra tokens to retain in the window.
+     extra_retained_tokens = vllm_config.num_reprefillable_tokens
++    # E112: keep the window behind a finished turn (`Params.turn_tokens`)
++    turn_tokens = int(os.environ.get("VLLM_MEOW_SWA_TURN", "0") or 0)
+     for layer_name, layer_config in merged_layer_configs.items():
+         config = layer_config.manager_config
+         if isinstance(config.params, SlidingWindowManager.Params):
+             merged_layer_configs[layer_name] = replace(
+                 layer_config,
+                 manager_config=config.replace_params(
+-                    extra_retained_tokens=extra_retained_tokens
++                    extra_retained_tokens=extra_retained_tokens,
++                    turn_tokens=turn_tokens,
+                 ),
+             )
+ 
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index a15f8c39e..58724a9c7 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -1095,6 +1095,11 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         must delay freeing/caching of blocks."""
+         bounded_replay: bool = False
+         """DeepSeek-V4.1: replay the window instead of prefix caching it."""
++        turn_tokens: int = 0
++        """E112 (VLLM_MEOW_SWA_TURN): tokens held behind the window while a
++        request runs; no hit needs them. One hit alignment is enough for the
++        window behind an aligned end of the output to be whole when the request
++        finishes, so that `cache_blocks_on_free` can keep it for the next turn."""
+         rebuilt_by_replay: bool = False
+         """Left out of prefix caching without a replay window of its own:
+         another group's bounded replay recomputes enough tokens to rebuild it
+@@ -1139,6 +1144,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+             params.sliding_window
+             - 1
+             + params.extra_retained_tokens
++            + params.turn_tokens
+             + max_in_flight_tokens,
+             max_model_len,
+         )
+@@ -1167,7 +1173,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         super().__init__(kv_cache_group, **kwargs)
+         params = self.manager_config.params
+         assert isinstance(params, SlidingWindowManager.Params)
+-        self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
++        self.num_retained_tokens = (
++            self.sliding_window_reach(self.manager_config) + params.turn_tokens
++        )
+ 
+     @classmethod
+     def find_longest_cache_hit(
+@@ -1328,6 +1336,52 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+ 
+         return mask
+ 
++    def _turn_window_start(self, done: int, end: int) -> int:
++        """First block a later request needs to resume at block `end`."""
++        params = self.manager_config.params
++        assert isinstance(params, SlidingWindowManager.Params)
++        return max(0, end - cdiv(params.sliding_window - 1, self.block_size))
++
++    def cache_blocks_on_free(self, request: Request) -> None:
++        """E112 (`Params.turn_tokens`): cache the window behind the end of a
++        finished request, where the next turn of a conversation resumes. Sparse
++        retention keeps the window at the prompt's end only, so the next turn
++        would compute this turn's output again."""
++        params = self.manager_config.params
++        assert isinstance(params, SlidingWindowManager.Params)
++        if (
++            not params.turn_tokens
++            or self.retention_interval is None
++            or not self.prefix_cacheable(self.manager_config)
++            or request.status
++            not in (
++                RequestStatus.FINISHED_STOPPED,
++                RequestStatus.FINISHED_LENGTH_CAPPED,
++                RequestStatus.FINISHED_REPETITION,
++            )
++        ):
++            return
++        blocks = self.req_to_blocks.get(request.request_id, [])
++        done = min(
++            max(0, request.num_computed_tokens - request.num_in_flight_tokens),
++            len(request.block_hashes) * self.block_pool.hash_block_size,
++        )
++        align = max(self.cache_hit_alignment_tokens or 0, self.block_size)
++        end = done // align * align // self.block_size
++        first = self._turn_window_start(done, end)
++        if end > len(blocks) or any(b.is_null for b in blocks[first:end]):
++            return  # part of the window is gone, and no hit could use the rest
++        for i in range(first, end):
++            if blocks[i].block_hash is None:
++                self.block_pool.cache_full_blocks(
++                    request=request,
++                    blocks=blocks,
++                    num_cached_blocks=i,
++                    num_full_blocks=i + 1,
++                    block_size=self.block_size,
++                    kv_cache_group_id=self.kv_cache_group_id,
++                )
++
+     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
+         """Get the number of tokens that will be skipped for attention computation.
+ 
+@@ -1395,6 +1449,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
+             the drafts each in-flight step counts in `T` and may reject."""
+             return (
+                 self.sliding_window
++                + self.turn_tokens
+                 + self.num_speculative_tokens * self.max_in_flight_steps
+             )
+ 
+@@ -1460,6 +1515,11 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
+             self.block_pool.free_blocks(freed)
+         self._num_null_prefix_blocks[request_id] = max(start, last_block)
+ 
++    def _turn_window_start(self, done: int, end: int) -> int:
++        # The next turn is longer than `done`; see `find_longest_cache_hit`.
++        reach = self.sliding_window_reach(self.manager_config)
++        return min(end, max(0, done + 1 - reach) // self.block_size)
++
+     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+         self._num_null_prefix_blocks.pop(request_id, None)
+         return super().pop_blocks_for_free(request_id)
+diff --git a/vllm/v1/worker/extensible_kv_cache.py b/vllm/v1/worker/extensible_kv_cache.py
+index ce49640cb..20de6af6d 100644
+--- a/vllm/v1/worker/extensible_kv_cache.py
++++ b/vllm/v1/worker/extensible_kv_cache.py
+@@ -4,6 +4,7 @@
+ 
+ import copy
+ import gc
++import os
+ from bisect import bisect_right
+ from collections.abc import Generator
+ from contextlib import contextmanager
+@@ -63,6 +64,10 @@ logger = init_logger(__name__)
+ # it, so ROCm keeps a larger floor.
+ KV_CACHE_MARGIN_FLOOR_BYTES = (3 if current_platform.is_rocm() else 1) << 30
+ KV_CACHE_MARGIN_FRACTION = 0.75
++# E112: a measured margin in MiB in place of both, for a fixed set-up whose real growth is known.
++_MEOW_MARGIN = int(os.environ.get("VLLM_MEOW_KV_MARGIN_MB", "0")) << 20
++if _MEOW_MARGIN:
++    KV_CACHE_MARGIN_FLOOR_BYTES, KV_CACHE_MARGIN_FRACTION = _MEOW_MARGIN, 0.0
+ # Part of the margin kept for allocations outside torch's caching allocator
+ # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
+ # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 4963f45e6..d6e544d71 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -218,6 +218,7 @@ _MEOW_HDUMP = __import__('os').environ.get('VLLM_MEOW_HDUMP', '')
+ 
+ # E105: exact-candidate target lm_head for top-k steps (off unless VLLM_MEOW_EXACT_HEAD=1).
+ from vllm.v1.worker.gpu.sample import meow_exact_head as _meow_xh  # noqa: E402
++from vllm.v1.worker.gpu.sample import meow_short_head as _meow_short  # noqa: E402
+ 
+ # E080: decode idle parts (off unless VLLM_MEOW_GFULL is set).
+ from vllm import meow_gfull as _meow_gfull  # noqa: E402
+@@ -667,6 +668,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             if _meow_xh.ON and self.masked_token_ids is None
+             else None
+         )
++        # E112 (VLLM_MEOW_SHORT_HEAD=1): verification rows from each card's best 64 logits.
++        self._meow_short = (
++            _meow_short.build(self.model)
++            if _meow_short.ON and self.masked_token_ids is None
++            else None
++        )
+ 
+         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
+             compile_model_with_stock_torch(self.model, self.vllm_config)
+@@ -1922,6 +1929,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     self.sampler.sampling_states,
+                     input_batch.expanded_idx_mapping,
+                 )
++            elif (
++                getattr(self, "_meow_short", None) is not None
++                and shard_metadata is None
++                and input_batch.num_draft_tokens > 0
++                and self.rejection_sampler is not None
++                and _meow_short.usable(
++                    self.sampler,
++                    input_batch.idx_mapping_np,
++                    sample_hidden_states.shape[0],
++                    grammar_output is not None,
++                )
++            ):
++                logits = self._meow_short.rows(
++                    sample_hidden_states,
++                    self.sampler.sampling_states,
++                    input_batch.expanded_idx_mapping,
++                )
++                self.sampler.meow_rows_ready = True
+             else:
+                 logits = self.model_state.compute_sample_logits(sample_hidden_states)
+ 
+@@ -1958,6 +1983,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 # Draft logits are needed for probabilistic rejection sampling.
+                 self.speculator.draft_logits,
+             )
++            self.sampler.meow_rows_ready = False
+ 
+         if shard_metadata is not None:
+             # Gather the sharded sampler outputs from the TP ranks into a single
+diff --git a/vllm/v1/worker/gpu/sample/meow_exact_head.py b/vllm/v1/worker/gpu/sample/meow_exact_head.py
+index 1033f2659..032e72516 100644
+--- a/vllm/v1/worker/gpu/sample/meow_exact_head.py
++++ b/vllm/v1/worker/gpu/sample/meow_exact_head.py
+@@ -327,14 +327,14 @@ class ExactHead:
+         self.fail_total.zero_()
+ 
+ 
+-def usable(sampler, idx_np: np.ndarray, num_rows: int, has_grammar: bool) -> bool:
++def usable(sampler, idx_np: np.ndarray, num_rows: int, has_grammar: bool, topk_max: int = TOPK_MAX) -> bool:
+     """Host gate: every row needs only its top-k exact and nothing reads the full row."""
+     if has_grammar or num_rows == 0 or num_rows > MAX_ROWS:
+         return False
+     st = sampler.sampling_states
+     temp = st.temperature.np[idx_np]
+     topk = st.top_k.np[idx_np]
+-    if not np.all((temp == 0) | ((topk >= 1) & (topk <= TOPK_MAX))):
++    if not np.all((temp == 0) | ((topk >= 1) & (topk <= topk_max))):
+         return False
+     if len(sampler.logits_processors) != 3 or getattr(sampler, "trace_replay_state", None) is not None:
+         return False
+diff --git a/vllm/v1/worker/gpu/sample/meow_short_head.py b/vllm/v1/worker/gpu/sample/meow_short_head.py
+new file mode 100644
+index 000000000..b593e43ef
+--- /dev/null
++++ b/vllm/v1/worker/gpu/sample/meow_short_head.py
+@@ -0,0 +1,218 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E112 VLLM_MEOW_SHORT_HEAD=1: the target's sampling row from each card's best 64 logits.
++
++A verification step whose rows all sample from at most 64 tokens (top_k 1..64, or temperature 0) and that no logits
++processor, logprobs request, grammar or thinking budget touches (meow_exact_head.usable) does not need the full row of
++every token on every card. The stock path gathers rows x vocab over PCIe, scales and soft-caps it, copies it to fp32
++and searches it for the top-k and top-p cuts: 0.71 ms of a 22 ms step at 8 requests. Here:
++
++  1. _block_max_kernel: the maximum of every block of 128 of this card's columns, in one pass over its head output.
++  2. _best_kernel: the 64 best columns by (value descending, column ascending). The 64th largest block maximum T is
++     reached by at least 64 columns, so every one of the best 64 is >= T and lies in one of the 64 chosen blocks.
++  3. one small all-gather of (value, token id), 512 bytes a row.
++  4. _finish_kernel: the 64 best of both cards hold the 64 best of the vocabulary, in the order of the stock filter
++     (ties to the lowest token id). It scales, soft-caps and applies the temperature in fp32 (the stock path rounds the
++     first two to bf16), keeps the row's top k, then the smallest prefix whose mass reaches top p, and writes the
++     survivors into a static [rows, vocab] fp32 table that is -inf everywhere else: it first clears what it wrote the
++     last time, so no step fills or reads the whole table here.
++
++The result is what Sampler.apply_sampling_params returns for these rows, so the caller skips that call
++(Sampler.meow_rows_ready). The model names its head, scale and cap in meow_short_head(). The first
++VLLM_MEOW_SHORT_HEAD_CHECK steps are compared with the stock filter on the full rows in fp32; the result is logged.
++"""
++
++import os
++
++import numpy as np
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++from vllm.v1.worker.gpu.sample import meow_exact_head
++from vllm.v1.worker.gpu.sample.meow_exact_head import _ordered, _unordered
++
++logger = init_logger(__name__)
++
++ON = os.environ.get("VLLM_MEOW_SHORT_HEAD", "0") == "1"
++CHECK = int(os.environ.get("VLLM_MEOW_SHORT_HEAD_CHECK", "0"))
++TOPK_MAX = 64
++C = 64  # columns kept per card
++G = 128  # columns per block
++S = 256  # slots of the compaction
++MAX_ROWS = 32
++SPLITS = 4  # programs per row of the block maxima
++
++
++@triton.jit
++def _block_max_kernel(x_ptr, stride, bmax_ptr, n, nb, SPLITS: tl.constexpr, G: tl.constexpr, STEP: tl.constexpr):
++    m = tl.program_id(0).to(tl.int64)
++    per = (nb + SPLITS - 1) // SPLITS
++    first = tl.program_id(1) * per
++    last = tl.minimum(first + per, nb)
++    for b in range(first, last, STEP):
++        blk = b + tl.arange(0, STEP)
++        col = blk[:, None] * G + tl.arange(0, G)[None, :]
++        x = tl.load(x_ptr + m * stride + col, mask=col < n, other=float("-inf")).to(tl.float32)
++        tl.store(bmax_ptr + m * nb + blk, tl.max(x, axis=1), mask=blk < last)
++
++
++@triton.jit
++def _best_kernel(x_ptr, stride, bmax_ptr, scr_ptr, pack_ptr, n, nb, start, NBP: tl.constexpr, C: tl.constexpr,
++                 G: tl.constexpr, S: tl.constexpr):
++    m = tl.program_id(0).to(tl.int64)
++    j = tl.arange(0, NBP)
++    bm = tl.load(bmax_ptr + m * nb + j, mask=j < nb, other=float("-inf"))
++    top = tl.topk((_ordered(bm).to(tl.int64) << 32) + (0xFFFFFFFF - j.to(tl.int64)), C)
++    blk = 0xFFFFFFFF - (top & 0xFFFFFFFF)
++    t = _unordered((tl.min(top, axis=0) >> 32).to(tl.int32))
++    cols = tl.reshape(blk[:, None] * G + tl.arange(0, G)[None, :], [C * G])
++    x = tl.load(x_ptr + m * stride + cols, mask=cols < n, other=float("-inf")).to(tl.float32)
++    key = (_ordered(x).to(tl.int64) << 32) + (0xFFFFFFFF - cols)
++    keep = x >= t
++    pos = tl.cumsum(keep.to(tl.int32), axis=0) - 1
++    slots = tl.arange(0, S)
++    lowest = _ordered(tl.full([S], float("-inf"), tl.float32)).to(tl.int64) << 32
++    tl.store(scr_ptr + m * S + slots, lowest)
++    tl.debug_barrier()
++    tl.store(scr_ptr + m * S + pos, key, mask=keep & (pos < S))
++    tl.debug_barrier()
++    if tl.sum(keep.to(tl.int32), axis=0) <= S:
++        best = tl.topk(tl.load(scr_ptr + m * S + slots), C)
++    else:
++        best = tl.topk(key, C)
++    i = tl.arange(0, C)
++    tl.store(pack_ptr + m * (2 * C) + i, _unordered((best >> 32).to(tl.int32)))
++    tl.store(pack_ptr + m * (2 * C) + C + i, (0xFFFFFFFF - (best & 0xFFFFFFFF) + start).to(tl.float32))
++
++
++@triton.jit
++def _finish_kernel(g_ptr, idx_ptr, temp_ptr, topk_ptr, topp_ptr, old_ptr, out_ptr, V, rows, mult, cap,
++                   TP: tl.constexpr, C: tl.constexpr, CAP: tl.constexpr, LOWEST: tl.constexpr):
++    # g: rank r's pack row m at (r * rows + m) * 2C: C values, then C token ids
++    m = tl.program_id(0)
++    i = tl.arange(0, TP * C)
++    row_ptr = out_ptr + m.to(tl.int64) * V
++    old = tl.load(old_ptr + m * (TP * C) + i)
++    tl.store(row_ptr + old, tl.full([TP * C], float("-inf"), tl.float32))
++    if m < rows:
++        req = tl.load(idx_ptr + m)
++        temp = tl.load(temp_ptr + req)
++        k = tl.load(topk_ptr + req).to(tl.int32)
++        p = tl.load(topp_ptr + req).to(tl.float32)
++        k = tl.where(temp == 0.0, 1, k)
++        base = g_ptr + ((i // C) * rows + m) * (2 * C) + i % C
++        tok = tl.load(base + C).to(tl.int64)
++        key = (_ordered(tl.load(base)).to(tl.int64) << 32) + (0xFFFFFFFF - tok)
++        key = tl.sort(key, descending=True)
++        tok = 0xFFFFFFFF - (key & 0xFFFFFFFF)
++        x = _unordered((key >> 32).to(tl.int32)) * mult
++        if CAP:
++            e = tl.exp(-2.0 * tl.abs(x) / cap)  # tanh: Triton has none
++            x = tl.where(x < 0, -cap, cap) * ((1.0 - e) / (1.0 + e))
++        x = x / tl.where(temp == 0.0, 1.0, temp)
++        top = tl.max(x, axis=0)
++        mass = tl.where(i < k, tl.exp(x - top), 0.0)
++        before = tl.cumsum(mass, axis=0) - mass
++        keep = (i < k) & ((i == 0) | (p >= 1.0) | (before < p * tl.sum(mass, axis=0)))
++        tl.debug_barrier()
++        tl.store(row_ptr + tok, x, mask=keep & (x > LOWEST))
++        tl.store(old_ptr + m * (TP * C) + i, tok)
++
++
++def usable(sampler, idx_np: np.ndarray, num_rows: int, has_grammar: bool) -> bool:
++    """Host gate of one step; every card sees the same sampling states and answers alike."""
++    if sampler.compute_nans or sampler.return_sampling_mask or np.any(sampler.sampling_states.min_p.np[idx_np] != 0.0):
++        return False
++    return num_rows <= MAX_ROWS and meow_exact_head.usable(sampler, idx_np, num_rows, has_grammar, TOPK_MAX)
++
++
++class ShortHead:
++    """Static buffers of one card; rows() for one step."""
++
++    def __init__(self, n_valid: int, start: int, vocab: int, tp: int, mult: float, cap: float | None, device,
++                 head=None, processor=None, group=None):
++        self.head, self.processor, self.group = head, processor, group
++        self.checks, self.seen, self.wrong, self.off = CHECK, 0, 0, 0.0
++        self.n, self.start, self.vocab, self.tp, self.mult, self.cap = n_valid, start, vocab, tp, mult, cap
++        self.nb = triton.cdiv(n_valid, G)
++        self.nbp = triton.next_power_of_2(self.nb)
++        f32 = dict(dtype=torch.float32, device=device)
++        self.bmax = torch.empty(MAX_ROWS, self.nb, **f32)
++        self.scr = torch.empty(MAX_ROWS, S, dtype=torch.int64, device=device)
++        self.pack = torch.zeros(MAX_ROWS, 2 * C, **f32)
++        self.gbuf = torch.zeros(tp * MAX_ROWS, 2 * C, **f32)
++        self.out = torch.full((MAX_ROWS, vocab), float("-inf"), **f32)
++        self.old = torch.zeros(MAX_ROWS, tp * C, dtype=torch.int64, device=device)
++
++    def best(self, x: torch.Tensor) -> torch.Tensor:
++        """This card's pack rows from its head output x [rows, >= n_valid] (bf16)."""
++        m = x.shape[0]
++        _block_max_kernel[(m, SPLITS)](x, x.stride(0), self.bmax, self.n, self.nb, SPLITS=SPLITS, G=G, STEP=8,
++                                       num_warps=4)
++        _best_kernel[(m,)](x, x.stride(0), self.bmax, self.scr, self.pack, self.n, self.nb, self.start, NBP=self.nbp,
++                           C=C, G=G, S=S, num_warps=8)
++        return self.pack[:m]
++
++    def finish(self, m: int, idx, temp, topk, topp) -> torch.Tensor:
++        """After the packs of every card are in gbuf[:tp * m], rank by rank: the rows, ready for the sampler."""
++        _finish_kernel[(MAX_ROWS,)](self.gbuf, idx, temp, topk, topp, self.old, self.out, self.vocab, m, self.mult,
++                                    self.cap or 1.0, TP=self.tp, C=C, CAP=self.cap is not None,
++                                    LOWEST=-3.4028234663852886e38, num_warps=4)
++        return self.out[:m]
++
++    def rows(self, h: torch.Tensor, states, idx: torch.Tensor) -> torch.Tensor:
++        """[rows, vocab] fp32 for the hidden states of a step that passed usable(): a static buffer, rewritten by the
++        next step."""
++        from vllm.v1.worker.gpu import meow_ipc_ag
++
++        m = h.shape[0]
++        x = self.processor._apply_head(self.head, h, None)
++        pack, both = self.best(x), self.gbuf[: self.tp * m]
++        if not (meow_ipc_ag.ON and meow_ipc_ag.gather(pack, both) is not None):
++            torch.distributed.all_gather_into_tensor(both, pack.contiguous(), group=self.group.device_group)
++        out = self.finish(m, idx, states.temperature.gpu, states.top_k.gpu, states.top_p.gpu)
++        if self.checks > 0:
++            self._check(x, states, idx, out)
++        return out
++
++    def _check(self, x, states, idx, out) -> None:
++        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
++
++        full = self.processor._gather_logits(x)[:, : self.vocab].float() * self.mult
++        if self.cap is not None:
++            full = self.cap * torch.tanh(full / self.cap)
++        req = idx.long()
++        temp, k, p = states.temperature.gpu[req], states.top_k.gpu[req], states.top_p.gpu[req]
++        cold = temp == 0
++        full = full / torch.where(cold, 1.0, temp)[:, None]
++        ref = apply_top_k_top_p_triton(full, torch.where(cold, 1, k), torch.where(cold, 1.0, p))
++        a, b = ref.isfinite(), out.isfinite()
++        self.seen += len(x)
++        self.wrong += int((a != b).any(1).sum())
++        self.off = max(self.off, float(torch.where(a & b, ref - out, 0.0).abs().max()))
++        self.checks -= 1
++        if self.checks == 0:
++            logger.info("E112 short head: %d steps, %d rows against the full rows: %d rows keep other tokens, "
++                        "largest difference of a logit %.1e", CHECK, self.seen, self.wrong, self.off)
++
++
++def build(model) -> ShortHead | None:
++    """At load, for a model that describes its head in meow_short_head() -> (lm_head, logits processor, scale, cap)."""
++    owner = next((o for o in (model, getattr(model, "language_model", None)) if hasattr(o, "meow_short_head")), None)
++    if owner is None:
++        logger.warning("E112 short head off: %s does not describe its head", type(model).__name__)
++        return None
++    head, lp, mult, cap = owner.meow_short_head()
++    si = head.shard_indices
++    if head.tp_size != 2 or lp.scale != 1.0 or lp.soft_cap is not None or lp.logits_as_input:
++        logger.warning("E112 short head off: TP %d or a logits processor of another form", head.tp_size)
++        return None
++    from vllm.distributed import get_tp_group
++
++    start = si.org_vocab_start_index
++    n_valid = si.org_vocab_end_index - start
++    sh = ShortHead(n_valid, start, lp.org_vocab_size, head.tp_size, mult, cap, torch.device("cuda", torch.cuda.current_device()),
++                   head, lp, get_tp_group())
++    logger.info("E112 short head on: best %d of columns %d to %d per card, scale %.4f, cap %s", C, start,
++                start + n_valid, mult, cap)
++    return sh
+diff --git a/vllm/v1/worker/gpu/sample/prompt_logprob.py b/vllm/v1/worker/gpu/sample/prompt_logprob.py
+index 2a208f47a..d1a34fa7a 100644
+--- a/vllm/v1/worker/gpu/sample/prompt_logprob.py
++++ b/vllm/v1/worker/gpu/sample/prompt_logprob.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ 
+@@ -17,7 +18,8 @@ from vllm.v1.worker.gpu.sample.logprob import (
+     compute_topk_scores,
+ )
+ 
+-CHUNK_SIZE = 1024
++# E112: on a 202k vocab 1024 rows take 1.2 GiB, which the sizing of the KV cache then keeps free for good.
++CHUNK_SIZE = int(os.environ.get("VLLM_MEOW_PROMPT_LOGPROB_CHUNK", "1024"))
+ # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
+ # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
+ TOPK_MAX_ELEMENTS = 64 << 20
+diff --git a/vllm/v1/worker/gpu/sample/sampler.py b/vllm/v1/worker/gpu/sample/sampler.py
+index 853e3ff84..c5c462b06 100644
+--- a/vllm/v1/worker/gpu/sample/sampler.py
++++ b/vllm/v1/worker/gpu/sample/sampler.py
+@@ -54,6 +54,9 @@ class Sampler:
+         return_sampling_mask: bool = False,
+         custom_logits_processors: Sequence[LogitsProcessor] = (),
+     ):
++        # E112: set for a step whose rows come from meow_short_head, already
++        # scaled and cut to top-k / top-p.
++        self.meow_rows_ready = False
+         self.logprobs_mode = logprobs_mode
+         self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
+         self.use_fp64_gumbel = use_fp64_gumbel
+@@ -232,7 +235,9 @@ class Sampler:
+         seq_lens_upper_bound_np: np.ndarray,
+         skip_top_k_top_p: bool = False,
+     ) -> torch.Tensor:
+-        if not np.any(self.needs_logits_processing[idx_mapping_np]):
++        if self.meow_rows_ready or not np.any(
++            self.needs_logits_processing[idx_mapping_np]
++        ):
+             return logits
+ 
+         # Copy logits to a new FP32 tensor.
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+index 4ea2d02e0..35ba8a32c 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -105,6 +105,17 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+         # E105: VLLM_MEOW_DRAFT_VOCAB prunes the quantized copy to a token subset.
+         from vllm.model_executor.layers.quantization.online import meow_prune
+ 
++        nvfp4_target = getattr(target_lm_head, "weight_global_scale", None) is not None
++        if lm_head_quant is None and meow_prune.PATH and nvfp4_target:
++            # E112: the target head is 4-bit already; prune its own rows.
++            from vllm.model_executor.layers.quantization.online import (
++                meow_prune_nvfp4,
++            )
++
++            dflash_model.lm_head = meow_prune_nvfp4.pruned_head(
++                target_lm_head, vllm_config.model_config.model
++            )
++            return dflash_model
+         dflash_model.lm_head = (
+             target_lm_head
+             if lm_head_quant is None

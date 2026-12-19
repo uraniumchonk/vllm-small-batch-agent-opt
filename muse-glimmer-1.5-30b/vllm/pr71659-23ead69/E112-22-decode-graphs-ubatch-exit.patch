@@ -1,0 +1,112 @@
+From f7eb83a4a2134075d201dbd7637022c646a71249 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-22: capture only the decode graphs a draft schedule
+ uses; a hung step ends the worker
+
+VLLM_MEOW_DECODE_GRAPHS='{"8":[1,2,3,4]}' lists the request counts per query length. A microbatch that failed
+left its sibling parked and the server up and deaf; now the worker ends after 15 s.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-22.
+---
+ vllm/config/compilation.py         | 13 ++++++++++++-
+ vllm/v1/worker/gpu/ubatch_utils.py | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
+index 4c5edb975..365e0faaf 100644
+--- a/vllm/config/compilation.py
++++ b/vllm/config/compilation.py
+@@ -3,7 +3,9 @@
+ 
+ import bisect
+ import enum
++import json
+ import math
++import os
+ from collections import Counter
+ from collections.abc import Callable, Iterable, Mapping
+ from dataclasses import dataclass, field, fields
+@@ -56,12 +58,21 @@ def decode_cudagraph_capture_shapes(
+     `sizes`, for each query length up to the most requests it maps to and
+     `max_tokens` tokens. A batch pads to the smallest graph that holds it, so
+     the first size above a limit is captured at the limit and larger ones are
+-    unreachable."""
++    unreachable.
++
++    E112 (VLLM_MEOW_DECODE_GRAPHS='{"4":[7,8]}', default off): for the query
++    lengths listed, the request counts to capture. A draft schedule by batch size
++    runs most pairs only in the step after a request came or left; each graph
++    takes about 38 MiB, and such a step can pad to the next larger one."""
+     sizes = sorted(set(sizes))
++    listed = json.loads(os.environ.get("VLLM_MEOW_DECODE_GRAPHS") or "{}")
+     shapes: set[tuple[int, int]] = set()
+     for q, max_reqs in query_lens.items():
+         limit = min(max_reqs, max_tokens // q)
+         reachable = sizes[: bisect.bisect_left(sizes, limit) + 1]
++        if limit >= 1 and str(q) in listed:
++            # the largest batch always has its graph
++            reachable = [n for n in listed[str(q)] if n < limit] + [limit]
+         shapes.update((min(n, limit), q) for n in reachable if limit >= 1)
+     return sorted(shapes, key=lambda shape: (shape[1], shape[0]))
+ 
+diff --git a/vllm/v1/worker/gpu/ubatch_utils.py b/vllm/v1/worker/gpu/ubatch_utils.py
+index 1fe6eb61c..ff95dbd5d 100644
+--- a/vllm/v1/worker/gpu/ubatch_utils.py
++++ b/vllm/v1/worker/gpu/ubatch_utils.py
+@@ -47,6 +47,21 @@ if TYPE_CHECKING:
+ 
+ logger = init_logger(__name__)
+ 
++# How long a step may go on after one of its microbatches failed.
++HUNG_STEP_SECONDS = 15.0
++
++
++def _end_hung_worker() -> None:
++    """End this worker process: a microbatch failed and its sibling still waits."""
++    logger.critical(
++        "A microbatch failed and the step did not end within %.0f s: "
++        "this worker ends now.",
++        HUNG_STEP_SECONDS,
++    )
++    for handler in logger.handlers:
++        handler.flush()
++    os._exit(1)
++
+ 
+ class UBatchState(NamedTuple):
+     """Per-microbatch inputs for one dual-batch-overlap step."""
+@@ -545,6 +560,7 @@ class UBatchRunner:
+ 
+         outputs: dict[int, Any] = {}
+         errors: dict[int, BaseException] = {}
++        hang_timers: list[threading.Timer] = []
+         dtype = self.vllm_config.model_config.dtype
+ 
+         @torch.inference_mode()
+@@ -575,6 +591,16 @@ class UBatchRunner:
+                 errors[ubatch_context.id] = e
+                 # The sibling may wait on a hand-off forever: log before the join.
+                 logger.exception("Microbatch %d failed", ubatch_context.id)
++                if not for_capture:
++                    # E112: a step that hangs leaves a server that takes requests
++                    # and never answers (64 large pictures at once, out of memory,
++                    # 2026-12-19). The join below cancels this; when it does not
++                    # come, the worker ends, the executor sees that and the server
++                    # goes down, so that whoever runs it can start it again.
++                    timer = threading.Timer(HUNG_STEP_SECONDS, _end_hung_worker)
++                    timer.daemon = True
++                    hang_timers.append(timer)
++                    timer.start()
+ 
+         # Threads own the forward context; keep it cleared and SMs reserved
+         # until finish joins them.
+@@ -603,6 +629,8 @@ class UBatchRunner:
+                 for thread in threads:
+                     thread.join()
+             finally:
++                for timer in hang_timers:
++                    timer.cancel()
+                 self._pending_finish = None
+                 stack.close()
+ 

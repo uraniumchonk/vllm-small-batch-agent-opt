@@ -1,0 +1,77 @@
+From 74ce0b9a152e33be6afd176e69c784c57b5b6d00 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-14: with microbatches, a hit on blocks another request
+ fills in the same step waits for the next step
+
+Every layer runs one half of the step before the other (--enable-dbo). A short request that hits a longer one's
+new blocks is sorted into the first half and read them before the second half wrote them. On by default;
+VLLM_MEOW_UBATCH_GUARD=0 turns it off.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-14.
+---
+ vllm/v1/core/kv_cache_manager.py | 11 +++++++++++
+ vllm/v1/core/sched/scheduler.py  | 21 +++++++++++++++++++++
+ 2 files changed, 32 insertions(+)
+
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 13fa99606..35e0fc542 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -1038,6 +1038,17 @@ class KVCacheManager:
+             offloads.append((group_id, block.block_id, boundary_tokens))
+         return offloads
+ 
++    def hits_blocks_of_this_step(self, blocks: KVCacheBlocks) -> bool:
++        """E112: whether one of these prefix-cache hits was taken from the pool
++        or cached in the current schedule call, i.e. is filled by its step."""
++        step_new = self.block_pool.step_new_block_ids
++        return bool(step_new) and any(
++            block.block_id in step_new
++            for group_blocks in blocks.blocks
++            for block in group_blocks
++            if not block.is_null
++        )
++
+     def new_step_starts(self) -> None:
+         """Notify the coordinator that a new step is starting."""
+         self.coordinator.new_step_starts()
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 81bac2287..66199f8f9 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -455,6 +455,15 @@ class Scheduler(SchedulerInterface):
+             )
+ 
+         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
++        # E112 (VLLM_MEOW_UBATCH_GUARD, default on; 0 turns it off): with
++        # microbatches, every layer runs one part of the step's tokens before the
++        # other, so a request of the first part would read blocks that a request
++        # of the second part has yet to write. A hit on blocks that are filled in
++        # the step being scheduled therefore waits for the next step.
++        self._meow_ubatch_guard = (
++            vllm_config.parallel_config.use_ubatching
++            and os.environ.get("VLLM_MEOW_UBATCH_GUARD", "1") != "0"
++        )
+ 
+         # Create the KV cache manager.
+         if hash_block_size is None:
+@@ -1449,6 +1458,18 @@ class Scheduler(SchedulerInterface):
+                         )
+                         connector_prefix_cache_hits = num_external_computed_tokens
+ 
++                    if (
++                        self._meow_ubatch_guard
++                        and num_new_local_computed_tokens
++                        and self.kv_cache_manager.hits_blocks_of_this_step(
++                            new_computed_blocks
++                        )
++                    ):
++                        # E112: another request fills these blocks in this very
++                        # step; next step they are written.
++                        skip_request(request_queue)
++                        continue
++
+                     # Total computed tokens (local + external).
+                     num_computed_tokens = (
+                         num_new_local_computed_tokens + num_external_computed_tokens

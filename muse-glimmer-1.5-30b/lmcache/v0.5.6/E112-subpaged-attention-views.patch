@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112: attention groups paged below their block size are re-viewed for
+ models without Mamba layers too (Muse Glimmer 1.5)
+
+FlashInfer pages at 64 tokens; the blocks of Glimmer hold 256 (window layers) and 512 (global layers, FP8).
+Registered as they were, the server took the groups for compressed ones and copied one page of each block, and
+answers after a load were garbage. E078 did this re-view for hybrid models only.
+
+Card: muse-glimmer-1.5-30b/lmcache/v0.5.6/README.md.
+---
+ .../integration/vllm/kv_cache_group_edits.py  | 29 +++++++++++++++++--
+ 1 file changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/lmcache/integration/vllm/kv_cache_group_edits.py b/lmcache/integration/vllm/kv_cache_group_edits.py
+index 4ef04f0..e2b714c 100644
+--- a/lmcache/integration/vllm/kv_cache_group_edits.py
++++ b/lmcache/integration/vllm/kv_cache_group_edits.py
+@@ -697,6 +697,26 @@ _EDITS: tuple[KVCacheGroupEdit, ...] = (
+ )
+ 
+ 
++def _has_subpaged_attention(
++    kv_cache_config: KVCacheConfig, kv_caches: Mapping[str, RegisteredKVCache]
++) -> bool:
++    """E112 (Muse Glimmer 1.5): an attention group paged below its block size.
++
++    FlashInfer pages at 64 tokens at most. Where groups of different bytes per
++    token share one block pool, the blocks hold 256 or 512 tokens, so a model
++    without Mamba layers needs the same re-view as a hybrid one; without it the
++    server copies one page of every block.
++    """
++    rule = _SubpagedAttentionViewEdit()
++    return any(
++        rule.matches(spec, kv_caches[name])
++        for group in kv_cache_config.kv_cache_groups
++        if is_managed_group(group) and not group_is_scratch(group)
++        for name, spec in group_layer_specs(group).items()
++        if name in kv_caches
++    )
++
++
+ def apply_kv_cache_group_edits(
+     kv_cache_config: KVCacheConfig | None,
+     kv_caches: Mapping[str, RegisteredKVCache],
+@@ -706,8 +726,8 @@ def apply_kv_cache_group_edits(
+ 
+     Each layer is checked against the ``_EDITS`` rules (first match wins) and
+     re-viewed by the matching rule; layers matching no rule pass through
+-    unchanged. ``None`` configs and configs without Mamba groups are returned
+-    as-is (as a dict): all current rules only apply to Mamba-hybrid models.
++    unchanged. ``None`` configs, and configs with neither Mamba groups nor an
++    attention group paged below its block size, are returned as-is (as a dict).
+ 
+     Args:
+         kv_cache_config: vLLM ``KVCacheConfig`` (read for per-group specs).
+@@ -725,7 +745,10 @@ def apply_kv_cache_group_edits(
+     """
+     # Backstop for connectors initialized without a kv_cache_config.
+     validate_kv_cache_groups(kv_cache_config)
+-    if kv_cache_config is None or not kv_cache_config.has_mamba_layers:
++    if kv_cache_config is None or not (
++        kv_cache_config.has_mamba_layers
++        or _has_subpaged_attention(kv_cache_config, kv_caches)
++    ):
+         return dict(kv_caches)
+ 
+     edited = dict(kv_caches)
+-- 
+2.43.0
+

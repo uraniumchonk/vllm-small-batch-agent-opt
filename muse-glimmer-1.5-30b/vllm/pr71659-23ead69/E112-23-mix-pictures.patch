@@ -1,0 +1,89 @@
+From 1a9c9b67f9b44b893fdcd90537023ee7168c01bd Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-23: prompts with pictures no longer wait for each other
+ under VLLM_MEOW_MIX_CHUNK
+
+Four requests of 12 pictures stood still: the prompt whose turn it was waited for room in the encoder cache,
+which prompts without a share of the step held. A prompt that waits for room has no share now, and after a step
+in which no prompt could use its share there is one without limits.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-23.
+---
+ vllm/v1/core/sched/scheduler.py | 37 +++++++++++++++++++++++++++++----
+ 1 file changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 182bb46f1..d8245f007 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -490,6 +490,7 @@ class Scheduler(SchedulerInterface):
+         self._meow_mix_paused = False  # the running prompts wait in this step
+         self._meow_mix_long_steps = 0  # steps with their tokens since the last pause
+         self._meow_mix_idle_pauses = 0  # pauses in a row that admitted nobody
++        self._meow_mix_stuck = False  # no prompt could use its share of a step
+ 
+         # Create the KV cache manager.
+         if hash_block_size is None:
+@@ -975,10 +976,15 @@ class Scheduler(SchedulerInterface):
+           for ever;
+         - VLLM_MEOW_MIX_ROUNDS steps without them follow, while answers are written;
+         - requests that wait for admission get a step before they go on.
+-        A prompt that is alone has the whole budget."""
++        A prompt that is alone has the whole budget.
++
++        A prompt that waits for room for its next picture has no share: that room is
++        held by prompts halfway through theirs, and these would wait for it. After a
++        step in which nobody could use a share there is one without limits."""
+         chunk = self._meow_mix_chunk
+         self._meow_mix_paused = False
+-        if not chunk or num_eligible_reqs <= 1:
++        stuck, self._meow_mix_stuck = self._meow_mix_stuck, False
++        if not chunk or num_eligible_reqs <= 1 or stuck:
+             self._meow_mix_left = None
+             self._meow_mix_long_steps = self._meow_mix_rounds_left = 0
+             return None
+@@ -1017,11 +1023,32 @@ class Scheduler(SchedulerInterface):
+             prompts.sort(reverse=True)
+             shares = {}
+             for _, remaining, request_id in prompts:
+-                shares[request_id] = min(remaining, self._meow_mix_left)
+-                self._meow_mix_left -= shares[request_id]
++                share = min(remaining, self._meow_mix_left)
++                if share and self._meow_waits_for_picture_room(request_id):
++                    share = 0
++                shares[request_id] = share
++                self._meow_mix_left -= share
++            self._meow_mix_stuck = True  # until one of them is scheduled
+             return shares
+         return {request_id: 0 for _, _, request_id in prompts}
+ 
++    def _meow_waits_for_picture_room(self, request_id: str) -> bool:
++        """Whether the next token of this prompt is part of an encoder input that is
++        not encoded yet and that the encoder cache has no room for."""
++        request = self.requests[request_id]
++        if not request.has_encoder_inputs:
++            return False
++        done = request.num_computed_tokens - request.num_output_placeholders
++        lo, hi = get_mm_features_in_window(
++            request.mm_features, start=done, end=done + 1
++        )
++        cache = self.encoder_cache_manager
++        return any(
++            cache.get_cached_num_encoder_embeds(request, i) is None
++            and request.get_num_encoder_embeds(i) > cache.num_freeable_slots
++            for i in range(lo, hi)
++        )
++
+     def _meow_mix_can_admit(self) -> bool:
+         """Whether a request waits that this step could start."""
+         if (
+@@ -1359,6 +1386,8 @@ class Scheduler(SchedulerInterface):
+             request_id = request.request_id
+             req_to_new_blocks[request_id] = new_blocks
+             num_scheduled_tokens[request_id] = num_new_tokens
++            if mix_shares and request_id in mix_shares:
++                self._meow_mix_stuck = False
+             token_budget -= num_new_tokens
+             input_budget -= num_new_tokens + draft_slots
+             req_index += 1

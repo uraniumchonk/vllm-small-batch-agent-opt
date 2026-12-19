@@ -1,0 +1,12 @@
+# The nine LMCache 0.5.6 patches of the Qwen4-35B-A3B set first (same files, by relative path), then the two Muse Glimmer 1.5 additions
+../../../qwen3.8-27b/lmcache/v0.5.6/E014-checkpoint-store.patch
+../../../qwen3.8-27b/lmcache/v0.5.6/E030-l2-index-disk-sync.patch
+../../../qwen3.8-27b/lmcache/v0.5.6/E033-local-skip-lookup.patch
+../../../qwen3.8-27b/lmcache/v0.5.6/E034-reserve-fallback-sync-evict.patch
+../../../qwen3.8-27b/lmcache/v0.5.6/E062-delay-free-only-stored.patch
+../../../qwen4-35b-a3b/lmcache/v0.5.6/E041-lookup-stop-on-none.patch
+../../../qwen4-35b-a3b/lmcache/v0.5.6/E078-qwen4-kv-groups.patch
+../../../qwen4-35b-a3b/lmcache/v0.5.6/E084-report-stored-states.patch
+../../../qwen4-35b-a3b/lmcache/v0.5.6/E085-retrieve-relock.patch
+E112-window-checkpoints.patch
+E112-subpaged-attention-views.patch

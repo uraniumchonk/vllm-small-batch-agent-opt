@@ -1,0 +1,147 @@
+From eda318d10254e9aa470322614bc9cd0e137324d7 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-24: one budget of vision tokens for a whole video,
+ frames that fit the decode limit
+
+VLLM_MEOW_VIDEO_TOKENS=<tokens>: the frames of a video share this many vision tokens, so more of them fit at a
+smaller size. VLLM_MEOW_VIDEO_FIT=1: a clip whose sampled frames would pass
+VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES gets fewer frames, not a refusal.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-24.
+---
+ vllm/model_executor/models/muse_glimmer.py | 36 ++++++++++++++++++----
+ vllm/multimodal/video_decoders/opencv.py   | 17 ++++++++++
+ 2 files changed, 47 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/model_executor/models/muse_glimmer.py b/vllm/model_executor/models/muse_glimmer.py
+index fd03c06f0..b36192133 100644
+--- a/vllm/model_executor/models/muse_glimmer.py
++++ b/vllm/model_executor/models/muse_glimmer.py
+@@ -35,6 +35,7 @@ import bisect
+ import inspect
+ import itertools
+ import math
++import os
+ import re
+ from collections.abc import Iterable, Mapping, Sequence
+ from functools import cached_property
+@@ -165,6 +166,20 @@ VIDEO_TOKEN = "<|video|>"
+ _VISION_MAX_PATCHES_PER_CHUNK = 16384
+ 
+ 
++def _video_token_budget() -> int:
++    """E112 (VLLM_MEOW_VIDEO_TOKENS, default 0 = off): vision tokens one whole video
++    may take. Its frame pairs share them, so a long clip is seen at more moments in
++    smaller frames and costs what a short one does."""
++    return int(os.environ.get("VLLM_MEOW_VIDEO_TOKENS", "0") or 0)
++
++
++def _video_group_tokens(num_groups: int, max_group_tokens: int) -> int:
++    budget = _video_token_budget()
++    if budget <= 0:
++        return max_group_tokens
++    return max(1, min(max_group_tokens, budget // max(num_groups, 1)))
++
++
+ def _video_timestamp_text(group_idx: int, temporal_patch_size: int, fps: float) -> str:
+     return f"Time: {group_idx * temporal_patch_size / fps:.1f}s"
+ 
+@@ -351,12 +366,15 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+             video_kwargs["temporal_patch_size"]
+         )
+         whole_groups = max(1, min(processor_groups, budget // max_group_tokens))
++        video_tokens = max(
++            num_groups * tokens_per_group,
++            min(whole_groups * max_group_tokens, budget - text_tokens[1]),
++        )
++        if (video_budget := _video_token_budget()) > 0:
++            video_tokens = min(video_tokens, max(video_budget, max_group_tokens))
+         return {
+             "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
+-            "video": max(
+-                num_groups * tokens_per_group,
+-                min(whole_groups * max_group_tokens, budget - text_tokens[1]),
+-            ),
++            "video": video_tokens,
+         }
+ 
+     def get_image_size_with_most_features(self) -> ImageSize:
+@@ -458,6 +476,8 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+         if budget <= text_tokens[1]:
+             return 1, max_group_tokens
+         max_tokens = max_groups * max_group_tokens
++        if (video_budget := _video_token_budget()) > 0:
++            max_tokens = min(max_tokens, max(video_budget, max_group_tokens))
+         max_frames = getattr(overrides, "num_frames", None)
+         frame_groups = (
+             max_tokens if max_frames is None else -(-max_frames // temporal_patch_size)
+@@ -649,7 +669,11 @@ class MuseGlimmerMultiModalProcessor(
+                             float(g * temporal_patch_size) / fps_fallback
+                         )
+ 
+-                if do_resize and pool_factor > 1 and not has_native_vcr:
++                group_tokens = _video_group_tokens(num_groups, max_tokens)
++                if do_resize and (
++                    (pool_factor > 1 and not has_native_vcr)
++                    or group_tokens < max_tokens
++                ):
+                     if isinstance(frames, (np.ndarray, torch.Tensor)):
+                         if (
+                             frames.ndim == 4
+@@ -662,7 +686,7 @@ class MuseGlimmerMultiModalProcessor(
+                     else:
+                         w, h = frames[0].size
+                     target_h, target_w = _smart_resize(
+-                        h, w, patch_size * merge_size * pool_factor, max_tokens
++                        h, w, patch_size * merge_size * pool_factor, group_tokens
+                     )
+                     frames = _resize_video_frames(frames, target_h, target_w)
+                 processed_videos.append(frames)
+diff --git a/vllm/multimodal/video_decoders/opencv.py b/vllm/multimodal/video_decoders/opencv.py
+index 79db7815d..5b56cc032 100644
+--- a/vllm/multimodal/video_decoders/opencv.py
++++ b/vllm/multimodal/video_decoders/opencv.py
+@@ -1,11 +1,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
+ from io import BytesIO
+ 
+ import numpy as np
+ import numpy.typing as npt
+ 
++from vllm import envs
+ from vllm.logger import init_logger
+ from vllm.utils.import_utils import PlaceholderModule
+ 
+@@ -26,6 +28,20 @@ except ImportError:
+ logger = init_logger(__name__)
+ 
+ 
++def _meow_fit_frames(frame_idx: list[int], width: int, height: int) -> list[int]:
++    """E112 (VLLM_MEOW_VIDEO_FIT=1): of a clip whose sampled frames would pass the
++    request's decode limit, as many evenly spaced ones as fit seven eighths of it, in
++    place of a refusal. The rest is room for the request's pictures."""
++    limit = envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES
++    if os.environ.get("VLLM_MEOW_VIDEO_FIT") != "1" or limit <= 0:
++        return frame_idx
++    fits = max(2, limit * 7 // 8 // max(1, width * height * 3))
++    if len(frame_idx) <= fits:
++        return frame_idx
++    keep = np.linspace(0, len(frame_idx) - 1, fits).round().astype(int)
++    return [frame_idx[i] for i in keep]
++
++
+ def decode_opencv(
+     loader_cls,
+     data: bytes,
+@@ -44,6 +60,7 @@ def decode_opencv(
+     frame_idx = loader_cls.compute_frames_index_to_sample(
+         source=source, target=target, **sampling_kwargs
+     )
++    frame_idx = _meow_fit_frames(frame_idx, width, height)
+     # OpenCV reads each distinct index once.
+     charge_sampled_frames(len(set(frame_idx)), width, height)
+     frames, valid = loader_cls.read_frames(

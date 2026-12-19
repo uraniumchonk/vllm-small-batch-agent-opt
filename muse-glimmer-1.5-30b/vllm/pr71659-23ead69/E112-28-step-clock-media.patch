@@ -1,0 +1,30 @@
+From d8e33c6cd0167cbbdb3ab5aee5f38b3b671cf29e Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-28: the step clock starts near the truth for pictures
+ and videos
+
+The first picture of a server was not waited for: a small request that came then waited for two steps of 1.4 s
+instead of one.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-28.
+---
+ vllm/v1/engine/meow_late.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/v1/engine/meow_late.py b/vllm/v1/engine/meow_late.py
+index 9294755a1..021fadb0d 100644
+--- a/vllm/v1/engine/meow_late.py
++++ b/vllm/v1/engine/meow_late.py
+@@ -26,8 +26,10 @@ class StepClock:
+ 
+     def __init__(self, late_ms: float) -> None:
+         self.late_ms = late_ms
++        # Starting values from Glimmer on the two cards, a little below the truth: to
++        # choose early costs a request a longer wait once, to choose late idles the card.
+         self.ms_per_token = 0.25
+-        self.ms_per_embed: dict[str, float] = {}  # by modality: looking at it
++        self.ms_per_embed = {"image": 0.15, "video": 0.5}  # looking at it
+         self._steps: dict[int, tuple[float, int, dict[str, int]]] = {}
+         self._last_end = 0.0
+ 

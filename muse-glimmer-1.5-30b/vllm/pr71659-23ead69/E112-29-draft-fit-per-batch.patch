@@ -1,0 +1,132 @@
+From e1af67c6e832bc01722fb8a57b458500d7714eab Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-29: draft counts for text that fits badly: a least fit
+ for each number of requests, their own graphs
+
+The longer draft costs 8% more time for one request and 22% for two, so it has to fit better there:
+VLLM_MEOW_DRAFT_SHORT takes [count, fit]. Counts of one and two drafts show the fit too, and counts that the
+schedule does not have get their CUDA graphs.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-29.
+---
+ vllm/config/vllm.py             | 13 +++++++++-
+ vllm/v1/core/sched/scheduler.py | 42 ++++++++++++++++++++++-----------
+ 2 files changed, 40 insertions(+), 15 deletions(-)
+
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 99de6a0b7..3cd9f3ad4 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -3,6 +3,7 @@
+ 
+ import copy
+ import getpass
++import json
+ import os
+ import tempfile
+ import threading
+@@ -808,11 +809,21 @@ class VllmConfig:
+             vllm_num_speculative_tokens=self.num_speculative_tokens,
+         )
+         # By ascending batch size, so each query length keeps its widest batch.
+-        return {
++        query_lens = {
+             k + num_new_sampled_tokens: batch_size
+             for batch_size, k in enumerate(dense_schedule)
+             if batch_size > 0
+         }
++        # E112 (VLLM_MEOW_DRAFT_SHORT): text whose drafts fit badly has counts of its
++        # own, `{batch size: count or [count, fit]}`; they need their graphs too.
++        short = json.loads(os.environ.get("VLLM_MEOW_DRAFT_SHORT", "") or "{}")
++        for batch_size, count in short.items():
++            count = count[0] if isinstance(count, list) else count
++            query_len = count + num_new_sampled_tokens
++            query_lens[query_len] = max(
++                query_lens.get(query_len, 0), min(int(batch_size), max_num_seqs)
++            )
++        return query_lens
+ 
+     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
+         """Request counts of the FULL graphs of one-token draft decodes (see
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 2d69d2a9b..f0ecea756 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -455,15 +455,12 @@ class Scheduler(SchedulerInterface):
+                 vllm_num_speculative_tokens=self.num_spec_tokens,
+             )
+ 
+-        # E112 (VLLM_MEOW_DRAFT_SHORT='{"1":7,"4":3}', default off): draft counts by
+-        # batch size for text whose drafts fit badly, see `_meow_num_drafts`.
+-        self._meow_short_drafts = {
+-            int(n): k
+-            for n, k in json.loads(
+-                os.environ.get("VLLM_MEOW_DRAFT_SHORT", "") or "{}"
+-            ).items()
+-        }
++        # E112 (VLLM_MEOW_DRAFT_SHORT='{"1":7,"2":[7,1.6]}', default off): draft counts
++        # by batch size for text whose drafts fit badly, see `_meow_num_drafts`.
+         self._meow_fit_min = float(os.environ.get("VLLM_MEOW_DRAFT_FIT_MIN", "0.85"))
++        self._meow_set_short_drafts(
++            json.loads(os.environ.get("VLLM_MEOW_DRAFT_SHORT", "") or "{}")
++        )
+         # VLLM_MEOW_TUNE=<json file>, for tests: settings to change while the engine
+         # runs, read again when the file changes.
+         self._meow_tune_path = os.environ.get("VLLM_MEOW_TUNE")
+@@ -944,22 +941,38 @@ class Scheduler(SchedulerInterface):
+         if self.dynamic_sd_lookup is not None and "drafts" in new:
+             self.dynamic_sd_lookup = [0, *new["drafts"]]
+         if "short_drafts" in new:
+-            self._meow_short_drafts = {int(n): k for n, k in new["short_drafts"].items()}
++            self._meow_set_short_drafts(new["short_drafts"])
+         logger.info("E112 tune: %s", new)
+ 
++    # What an accepted count says about the fit, the mean number of accepted drafts among
++    # the first three: by 1, 2 or 3 and more checked drafts. Where all of one or two are
++    # accepted the next ones often would have been (measured on Glimmer's prose and code).
++    _MEOW_FIT_SEEN = {1: (0, 1.9), 2: (0, 1, 2.6), 3: (0, 1, 2, 3)}
++
++    def _meow_set_short_drafts(self, by_size: dict) -> None:
++        """By batch size a draft count, or [count, the mean fit below which it is
++        taken]; without a fit VLLM_MEOW_DRAFT_FIT_MIN holds."""
++        self._meow_short_drafts = {
++            int(n): tuple(v) if isinstance(v, list) else (v, None)
++            for n, v in by_size.items()
++        }
++
+     def _meow_num_drafts(self, num_scheduled_tokens: dict[str, int]) -> int:
+         """Draft count of the next step of this batch. The configured count by batch
+         size is for text that the drafter knows well, as an agent's. Where few of the
+         first drafts are accepted, as in prose, the last positions of a long draft
+         hardly ever are, and checking them costs more than they bring: then
+-        VLLM_MEOW_DRAFT_SHORT has the count."""
++        VLLM_MEOW_DRAFT_SHORT has the count. How well they must fit depends on what the
++        longer draft costs: 8 rows more for one request, 16 for two."""
+         num_reqs = len(num_scheduled_tokens)
+         assert self.dynamic_sd_lookup is not None
+         num_drafts = self.dynamic_sd_lookup[num_reqs]
+-        short = self._meow_short_drafts.get(num_reqs, num_drafts)
++        short, fit_min = self._meow_short_drafts.get(num_reqs, (num_drafts, None))
+         if short != num_drafts:
+             fits = [self.requests[r].meow_draft_fit for r in num_scheduled_tokens]
+-            if sum(fits) < self._meow_fit_min * num_reqs:
++            if fit_min is None:
++                fit_min = self._meow_fit_min
++            if sum(fits) < fit_min * num_reqs:
+                 return short
+         return num_drafts
+ 
+@@ -2931,9 +2944,10 @@ class Scheduler(SchedulerInterface):
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
+-                if self._meow_short_drafts and num_verified >= 3:
++                if self._meow_short_drafts and num_verified:
++                    seen = self._MEOW_FIT_SEEN[min(num_verified, 3)]
+                     request.meow_draft_fit += 0.05 * (
+-                        min(num_accepted, 3) - request.meow_draft_fit
++                        seen[min(num_accepted, 3)] - request.meow_draft_fit
+                     )
+                 # Rejections roll back num_computed_tokens (and, under async
+                 # scheduling, num_output_placeholders, which covers the spec

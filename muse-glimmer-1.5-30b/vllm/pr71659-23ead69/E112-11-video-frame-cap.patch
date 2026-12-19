@@ -1,0 +1,91 @@
+From b256e28a917c518d12f05272f986eb68ca7d38e4 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-11: Glimmer video: the server's num_frames is the cap
+
+For the encoder budget and for what is kept of a video. With --media-io-kwargs
+'{"video":{"num_frames":64,"fps":2}}' a video is at most 32 groups = 8,192 tokens.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-11.
+---
+ vllm/model_executor/models/muse_glimmer.py | 39 ++++++++++++++++------
+ 1 file changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/vllm/model_executor/models/muse_glimmer.py b/vllm/model_executor/models/muse_glimmer.py
+index 786276a38..fd03c06f0 100644
+--- a/vllm/model_executor/models/muse_glimmer.py
++++ b/vllm/model_executor/models/muse_glimmer.py
+@@ -347,9 +347,9 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+             seq_len, num_videos, video_kwargs
+         )
+         max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+-        processor_groups = int(
+-            self.get_hf_processor().video_processor.num_frames
+-        ) // int(video_kwargs["temporal_patch_size"])
++        processor_groups = self._max_video_frames // int(
++            video_kwargs["temporal_patch_size"]
++        )
+         whole_groups = max(1, min(processor_groups, budget // max_group_tokens))
+         return {
+             "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
+@@ -391,6 +391,16 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+         num_text_tokens = text_tokens[num_groups]
+         return min(seq_len, max_encoder_tokens + num_text_tokens)
+ 
++    @cached_property
++    def _max_video_frames(self) -> int:
++        """Frames kept of one video: what the server tells its loader to return, else the
++        processor's own limit. _call_hf_processor holds every video to it."""
++        media_io_kwargs = self.ctx.get_mm_config().media_io_kwargs
++        loader_frames = int(media_io_kwargs.get("video", {}).get("num_frames") or 0)
++        if loader_frames > 0:
++            return loader_frames
++        return int(self.get_hf_processor().video_processor.num_frames)
++
+     @cached_property
+     def _video_text_tokens(self) -> list[int]:
+         return [1]
+@@ -405,12 +415,8 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+         temporal_patch_size = int(video_kwargs["temporal_patch_size"])
+         max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+         budget = seq_len // max(num_videos, 1)
+-        max_groups = budget
+-        media_io_kwargs = self.ctx.get_mm_config().media_io_kwargs
+-        loader_frames = int(media_io_kwargs.get("video", {}).get("num_frames") or 0)
+-        if loader_frames >= 0:
+-            frames = max(int(video_processor.num_frames), loader_frames)
+-            max_groups = round_up(frames, temporal_patch_size) // temporal_patch_size
++        frames = self._max_video_frames
++        max_groups = round_up(frames, temporal_patch_size) // temporal_patch_size
+         tokenizer = self.get_tokenizer()
+         fps = float(video_processor.fps)
+         text_tokens = self._video_text_tokens
+@@ -558,7 +564,10 @@ class MuseGlimmerMultiModalProcessor(
+                 )
+             )
+             sampling_fps = float(hf_kwargs.get("fps", video_processor.fps))
+-            max_frames = int(hf_kwargs.get("num_frames", video_processor.num_frames))
++            max_frames = min(
++                int(hf_kwargs.get("num_frames", video_processor.num_frames)),
++                self.info._max_video_frames,
++            )
+             do_resize = bool(hf_kwargs.get("do_resize", video_processor.do_resize))
+             has_native_vcr = (
+                 "video_compression_ratio"
+@@ -600,6 +609,16 @@ class MuseGlimmerMultiModalProcessor(
+                     else:
+                         frame_indices = sel
+                     n_frames = len(frames)
++                elif n_frames > max_frames:
++                    sel = np.linspace(0, n_frames - 1, max_frames).round().astype(int)
++                    frames = (
++                        frames[sel]
++                        if isinstance(frames, (np.ndarray, torch.Tensor))
++                        else [frames[i] for i in sel]
++                    )
++                    if frame_indices is not None:
++                        frame_indices = [frame_indices[i] for i in sel]
++                    n_frames = len(frames)
+ 
+                 # Pad to a multiple of temporal_patch_size (repeating last frame).
+                 rem = n_frames % temporal_patch_size

@@ -1,0 +1,57 @@
+From 35663bbbb037eb78da6ba252e3609b6c0ac13ae9 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-03: parser engine: drop info built once per tokenizer
+ and terminal set
+
+A chat request built it two or three times; with the 2,044 reserved tokens of Muse Glimmer 1.5 that was
+0.85 s per request on the API server's event loop.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-03.
+---
+ vllm/parser/engine/streaming_parser_engine.py | 29 +++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/vllm/parser/engine/streaming_parser_engine.py b/vllm/parser/engine/streaming_parser_engine.py
+index c697028f8..249e619a8 100644
+--- a/vllm/parser/engine/streaming_parser_engine.py
++++ b/vllm/parser/engine/streaming_parser_engine.py
+@@ -37,9 +37,38 @@ class _DropInfo:
+     extra_token_ids: dict[int, str]
+ 
+ 
++# E112: one entry per tokenizer and terminal set. A chat
++# request builds two or three engines, and a vocabulary with 2,044 reserved tokens
++# (Muse Glimmer 1.5) costs 0.35 s of regex compilation for each of them, on the API
++# server's event loop. The result is only read.
++_DROP_INFO_CACHE: dict = {}
++
++
+ def _build_drop_info(
+     config: ParserEngineConfig,
+     tokenizer,
++) -> _DropInfo | None:
++    key = (
++        id(tokenizer),
++        tuple((d.name, d.is_literal, d.pattern.pattern) for d in config.terminal_defs),
++        frozenset(config.token_id_terminals.values()),
++        frozenset(config.preserve_tokens),
++    )
++    hit = _DROP_INFO_CACHE.get(key)
++    if hit is None:
++        if len(_DROP_INFO_CACHE) >= 64:
++            _DROP_INFO_CACHE.clear()
++        # the tokenizer is kept with its entry, so its id is not reused
++        hit = _DROP_INFO_CACHE[key] = (
++            tokenizer,
++            _compute_drop_info(config, tokenizer),
++        )
++    return hit[1]
++
++
++def _compute_drop_info(
++    config: ParserEngineConfig,
++    tokenizer,
+ ) -> _DropInfo | None:
+     try:
+         special_tokens: list[str] = list(tokenizer.all_special_tokens)

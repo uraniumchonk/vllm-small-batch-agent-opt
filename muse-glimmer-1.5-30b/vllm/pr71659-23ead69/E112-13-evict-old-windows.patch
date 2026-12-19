@@ -1,0 +1,112 @@
+From a39af9dd514f2212e447be4c57823d6dd1421e03 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-13: evict the windows of a conversation's earlier turns
+ before idle conversations
+
+A finished request leaves two windows (56 to 112 blocks) behind. In plain LRU order those of all earlier turns
+stay as long as any other block, so about 50 turns of other conversations push an idle one out of a
+5,648-block pool that is 20-30% in use. The windows of the last two turns keep their place in LRU order, older
+ones go first. On with VLLM_MEOW_SWA_TURN.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-13.
+---
+ vllm/v1/core/single_type_kv_cache_manager.py | 71 +++++++++++++++++++-
+ 1 file changed, 70 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 58724a9c7..c3162b25e 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -3,7 +3,7 @@
+ import itertools
+ import os
+ from abc import ABC, abstractmethod
+-from collections import defaultdict
++from collections import OrderedDict, defaultdict
+ from collections.abc import Iterable, Sequence
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any, ClassVar, Final
+@@ -1176,6 +1176,39 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         self.num_retained_tokens = (
+             self.sliding_window_reach(self.manager_config) + params.turn_tokens
+         )
++        # E112 (`Params.turn_tokens`), for `_retire_older_windows`: the last block
++        # of each window a finished request left -> the hashes of its windows and of
++        # those of the request before it; and where each live request resumed.
++        self._turns: OrderedDict[
++            BlockHash, tuple[dict[BlockHash, None], dict[BlockHash, None]]
++        ] = OrderedDict()
++        self._hit_end: dict[str, int] = {}
++
++    def add_local_computed_blocks(
++        self,
++        request_id: str,
++        new_computed_blocks: Sequence[KVCacheBlock],
++        num_local_computed_tokens: int,
++        num_external_computed_tokens: int,
++    ) -> None:
++        super().add_local_computed_blocks(
++            request_id,
++            new_computed_blocks,
++            num_local_computed_tokens,
++            num_external_computed_tokens,
++        )
++        if self._turns:
++            self._hit_end[request_id] = (
++                num_local_computed_tokens + num_external_computed_tokens
++            ) // self.block_size
++
++    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
++        self._hit_end.pop(request_id, None)
++        return super().pop_blocks_for_free(request_id)
++
++    def reset_prefix_cache(self) -> None:
++        super().reset_prefix_cache()
++        self._turns.clear()
+ 
+     @classmethod
+     def find_longest_cache_hit(
+@@ -1381,6 +1414,42 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+                     block_size=self.block_size,
+                     kv_cache_group_id=self.kv_cache_group_id,
+                 )
++        if end:
++            self._retire_older_windows(request, first, end, align)
++
++    def _retire_older_windows(
++        self, request: Request, first: int, end: int, align: int
++    ) -> None:
++        """E112: a request leaves two windows, at its prompt's end and at blocks
++        `[first, end)`. The next turn of the conversation needs one of them, and a
++        retry of the last turn one of the request before. In plain LRU order the
++        windows of all earlier turns stay as long as any other block, and push idle
++        conversations out of the pool: evict those before anything else cached."""
++        params = self.manager_config.params
++        assert isinstance(params, SlidingWindowManager.Params)
++        hashes = resolve_block_hashes(
++            request.block_hashes, self.block_pool.hash_block_size, self.block_size
++        )
++        prompt_end = (request.num_prompt_tokens - 1) // align * align // self.block_size
++        need = cdiv(params.sliding_window - 1, self.block_size)
++        mine = dict.fromkeys(
++            hashes[i]
++            for a, b in ((max(0, prompt_end - need), prompt_end), (first, end))
++            for i in range(a, b)
++        )
++        hit = self._hit_end.get(request.request_id, 0)
++        last, older = (self._turns.get(hashes[hit - 1]) if hit else None) or ({}, {})
++        found = (
++            self.block_pool.get_cached_block(h, [self.kv_cache_group_id])
++            for h in older
++            if h not in mine and h not in last
++        )
++        self.block_pool.deprioritize_stored_blocks(b[0] for b in found if b)
++        for i in {prompt_end, end} - {0}:
++            self._turns[hashes[i - 1]] = (mine, last)
++            self._turns.move_to_end(hashes[i - 1])
++        while len(self._turns) > 1024:
++            self._turns.popitem(last=False)
+ 
+     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
+         """Get the number of tokens that will be skipped for attention computation.

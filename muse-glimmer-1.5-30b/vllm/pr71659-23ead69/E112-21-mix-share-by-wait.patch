@@ -1,0 +1,65 @@
+From da4fe94d8a55d519e9d72124fb8cb9033f34f3e8 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-21: prompts share a step by how long they have waited
+ for their size
+
+By the least left alone, a 15K prompt waited 45 s while new ones kept passing it.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-21.
+---
+ vllm/v1/core/sched/scheduler.py | 16 +++++++++-------
+ 1 file changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index d2cbb9a1d..182bb46f1 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -970,8 +970,9 @@ class Scheduler(SchedulerInterface):
+         A step takes as long as it has tokens, and every request in it waits for
+         its end; a running prompt that takes the whole budget also keeps new
+         requests out until it is done. So with others around:
+-        - all prompts together compute n tokens a step, the one with the least left
+-          first (every fourth step the oldest first);
++        - all prompts together compute n tokens a step, first the one that has waited
++          longest for its size: a short one soon, and a long one is not passed over
++          for ever;
+         - VLLM_MEOW_MIX_ROUNDS steps without them follow, while answers are written;
+         - requests that wait for admission get a step before they go on.
+         A prompt that is alone has the whole budget."""
+@@ -982,6 +983,7 @@ class Scheduler(SchedulerInterface):
+             self._meow_mix_long_steps = self._meow_mix_rounds_left = 0
+             return None
+         self._meow_mix_left = chunk
++        now = time.time()
+         prompts = []
+         answering = False
+         for request in self.running:
+@@ -991,7 +993,8 @@ class Scheduler(SchedulerInterface):
+                 - request.num_computed_tokens
+             )
+             if remaining > self._MEOW_MIX_SMALL:
+-                prompts.append((remaining, request.request_id))
++                waited = (now - request.arrival_time) / remaining
++                prompts.append((waited, remaining, request.request_id))
+             elif remaining > 0:
+                 answering = True
+         if not prompts:
+@@ -1011,14 +1014,13 @@ class Scheduler(SchedulerInterface):
+         else:
+             self._meow_mix_long_steps += 1
+             self._meow_mix_rounds_left = self._meow_mix_rounds
+-            if self.current_step % 4:
+-                prompts.sort(key=lambda prompt: prompt[0])
++            prompts.sort(reverse=True)
+             shares = {}
+-            for remaining, request_id in prompts:
++            for _, remaining, request_id in prompts:
+                 shares[request_id] = min(remaining, self._meow_mix_left)
+                 self._meow_mix_left -= shares[request_id]
+             return shares
+-        return {request_id: 0 for _, request_id in prompts}
++        return {request_id: 0 for _, _, request_id in prompts}
+ 
+     def _meow_mix_can_admit(self) -> bool:
+         """Whether a request waits that this step could start."""

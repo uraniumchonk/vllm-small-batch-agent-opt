@@ -1,0 +1,315 @@
+From e1042deedda720221e1874b485e14d77872eb6eb Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-27: a small request waits for one short step of a long
+ prompt, not for two long ones
+
+VLLM_MEOW_MIX_ALONE=1: a prompt that is alone computes VLLM_MEOW_MIX_CHUNK tokens a step too, not the whole
+budget. VLLM_MEOW_LATE_MS=<m>: the step after a long one is chosen m ms before the long one should end, so that
+requests which arrive meanwhile are in it (v1/engine/meow_late.py learns how long steps take).
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-27.
+---
+ vllm/meow_tune.py               | 20 +++++++++
+ vllm/v1/core/sched/scheduler.py |  8 +++-
+ vllm/v1/engine/core.py          | 35 +++++++++++++--
+ vllm/v1/engine/meow_late.py     | 77 +++++++++++++++++++++++++++++++++
+ vllm/v1/worker/ubatch_utils.py  | 18 +-------
+ 5 files changed, 136 insertions(+), 22 deletions(-)
+ create mode 100644 vllm/meow_tune.py
+ create mode 100644 vllm/v1/engine/meow_late.py
+
+diff --git a/vllm/meow_tune.py b/vllm/meow_tune.py
+new file mode 100644
+index 000000000..d1722f4eb
+--- /dev/null
++++ b/vllm/meow_tune.py
+@@ -0,0 +1,20 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""E112: settings that a test changes on a running engine, so that two of them are
++compared on the same requests (VLLM_MEOW_TUNE=<json file>; not set in production)."""
++
++import json
++import os
++from typing import Any
++
++_PATH = os.environ.get("VLLM_MEOW_TUNE")
++
++
++def tuned(key: str, default: Any) -> Any:
++    if not _PATH:
++        return default
++    try:
++        with open(_PATH) as f:
++            return json.load(f).get(key, default)
++    except (OSError, ValueError):
++        return default
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 7efb7a9d1..2d69d2a9b 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -484,6 +484,7 @@ class Scheduler(SchedulerInterface):
+         # E112 (VLLM_MEOW_MIX_CHUNK, default 0 = off): `_meow_mix_shares`
+         self._meow_mix_chunk = int(os.environ.get("VLLM_MEOW_MIX_CHUNK", "0") or 0)
+         self._meow_mix_rounds = int(os.environ.get("VLLM_MEOW_MIX_ROUNDS", "0") or 0)
++        self._meow_mix_alone = os.environ.get("VLLM_MEOW_MIX_ALONE", "0") == "1"
+         self._meow_mix_rounds_left = 0
+         # prompt tokens left for requests admitted in this step; None: no limit
+         self._meow_mix_left: int | None = None
+@@ -938,6 +939,7 @@ class Scheduler(SchedulerInterface):
+         self._meow_tune_mtime = mtime
+         self._meow_mix_chunk = new.get("mix_chunk", self._meow_mix_chunk)
+         self._meow_mix_rounds = new.get("mix_rounds", self._meow_mix_rounds)
++        self._meow_mix_alone = new.get("mix_alone", self._meow_mix_alone)
+         self._meow_fit_min = new.get("fit_min", self._meow_fit_min)
+         if self.dynamic_sd_lookup is not None and "drafts" in new:
+             self.dynamic_sd_lookup = [0, *new["drafts"]]
+@@ -977,7 +979,8 @@ class Scheduler(SchedulerInterface):
+           is not passed over for ever;
+         - VLLM_MEOW_MIX_ROUNDS steps without them follow, while answers are written;
+         - requests that wait for admission get a step before they go on.
+-        A prompt that is alone has the whole budget.
++        A prompt that is alone has the whole budget, or with VLLM_MEOW_MIX_ALONE=1 n
++        tokens too: a request that arrives meanwhile waits for a shorter step.
+ 
+         A prompt that waits for room for its next picture has no share: that room is
+         held by prompts halfway through theirs, and these would wait for it. After a
+@@ -985,7 +988,8 @@ class Scheduler(SchedulerInterface):
+         chunk = self._meow_mix_chunk
+         self._meow_mix_paused = False
+         stuck, self._meow_mix_stuck = self._meow_mix_stuck, False
+-        if not chunk or num_eligible_reqs <= 1 or stuck:
++        alone = num_eligible_reqs <= 1 and not self._meow_mix_alone
++        if not chunk or alone or stuck:
+             self._meow_mix_left = None
+             self._meow_mix_long_steps = self._meow_mix_rounds_left = 0
+             return None
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index cfb98b641..6509c87aa 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -100,6 +100,7 @@ from vllm.v1.engine import (
+     UtilityOutput,
+     UtilityResult,
+ )
++from vllm.v1.engine.meow_late import StepClock
+ from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
+ from vllm.v1.engine.utils import (
+     EngineHandshakeMetadata,
+@@ -249,6 +250,10 @@ class EngineCore:
+             and parallel_config.data_parallel_size == 1
+         )
+ 
++        # E112 (VLLM_MEOW_LATE_MS): see meow_late.py
++        late_ms = float(os.environ.get("VLLM_MEOW_LATE_MS", "0") or 0)
++        self._meow_clock = StepClock(late_ms) if late_ms > 0 else None
++
+         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
+         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
+ 
+@@ -756,10 +761,13 @@ class EngineCore:
+         return future.result()
+ 
+     def _handle_inputs_while_waiting(
+-        self, future: Future[Any], stop_on_add: bool = False
++        self,
++        future: Future[Any],
++        stop_on_add: bool = False,
++        until: float | None = None,
+     ) -> bool:
+-        """Handle inputs until the output is ready. Returns True if `stop_on_add`
+-        and a request was added first."""
++        """Handle inputs until the output is ready, or time.monotonic() is `until`.
++        Returns True if `stop_on_add` and a request was added first."""
+         return False
+ 
+     def post_step(self, model_executed: bool) -> None:
+@@ -795,6 +803,13 @@ class EngineCore:
+         # Note that this is not blocking.
+         assert len(batch_queue) < self.batch_queue_size
+ 
++        clock = self._meow_clock
++        if clock is not None and len(batch_queue) == 1 and self.deferred_step is None:
++            running_future, running_step, _ = batch_queue[0]
++            choose_at = clock.choose_next_at(running_step)
++            if choose_at is not None:
++                self._handle_inputs_while_waiting(running_future, until=choose_at)
++
+         model_executed = False
+         # Workers need a deferred step's sample_tokens() before the next step.
+         if self.deferred_step is None and self.scheduler.should_schedule():
+@@ -803,6 +818,8 @@ class EngineCore:
+                 exec_future = self.model_executor.execute_model(
+                     scheduler_output, non_block=True
+                 )
++            if clock is not None:
++                clock.sent(scheduler_output, self.scheduler.requests)
+             if not self.is_mm_encoder_only:
+                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
+             if model_executed:
+@@ -861,6 +878,8 @@ class EngineCore:
+                 # call failed - raise that exception.
+                 exec_model_fut.result()
+                 raise RuntimeError("unexpected error")
++        if clock is not None:
++            clock.done(scheduler_output)
+         iteration_details = self._untimed_iteration_details(scheduler_output)
+ 
+         # Before processing the model output, process any aborts that happened
+@@ -2010,7 +2029,10 @@ class EngineCoreProc(EngineCore):
+         return True
+ 
+     def _handle_inputs_while_waiting(
+-        self, future: Future[Any], stop_on_add: bool = False
++        self,
++        future: Future[Any],
++        stop_on_add: bool = False,
++        until: float | None = None,
+     ) -> bool:
+         """Handle new requests and aborts while waiting for a step's output."""
+         poll: Callable[[], bool] | None = getattr(future, "poll", None)
+@@ -2030,6 +2052,11 @@ class EngineCoreProc(EngineCore):
+                             return True
+                     else:
+                         self._deferred_inputs.append(req)
++                elif until is not None:
++                    left = until - time.monotonic()
++                    if left <= 0:
++                        break
++                    time.sleep(min(left, _INPUT_POLL_INTERVAL_S))
+                 elif time.monotonic() < spin_deadline:
+                     # Spin on something cheaper than poll(), to leave the GIL
+                     # free more of the time for the input and output threads.
+diff --git a/vllm/v1/engine/meow_late.py b/vllm/v1/engine/meow_late.py
+new file mode 100644
+index 000000000..9294755a1
+--- /dev/null
++++ b/vllm/v1/engine/meow_late.py
+@@ -0,0 +1,77 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""E112 (VLLM_MEOW_LATE_MS=m, 0 = off): what runs after a long step is chosen late.
++
++Two steps are in flight, so the next one is chosen when the running one starts. While a
++long prompt is read both take 0.6 s and longer, and a request that arrives in the first
++waits for the end of the second. The card starts the second when the first ends, so it
++is enough to choose it m ms before that: requests that arrived meanwhile are in it. When
++the running step should end is learned from the steps before it; when it ends earlier,
++the next one is chosen at once and the card waits a few ms for it.
++"""
++
++import time
++from typing import TYPE_CHECKING
++
++from vllm.meow_tune import tuned
++
++if TYPE_CHECKING:
++    from vllm.v1.core.sched.output import SchedulerOutput
++    from vllm.v1.request import Request
++
++
++class StepClock:
++    MIN_MS = 150.0  # shorter steps are not waited for
++    MIN_TOKENS = 1024  # steps of at least that many tell the time of a token
++
++    def __init__(self, late_ms: float) -> None:
++        self.late_ms = late_ms
++        self.ms_per_token = 0.25
++        self.ms_per_embed: dict[str, float] = {}  # by modality: looking at it
++        self._steps: dict[int, tuple[float, int, dict[str, int]]] = {}
++        self._last_end = 0.0
++
++    def sent(self, step: "SchedulerOutput", requests: "dict[str, Request]") -> None:
++        """`step` was given to the workers."""
++        embeds: dict[str, int] = {}
++        for request_id, inputs in step.scheduled_encoder_inputs.items():
++            request = requests.get(request_id)
++            for i in inputs if request is not None else ():
++                kind = request.mm_features[i].modality
++                embeds[kind] = embeds.get(kind, 0) + request.get_num_encoder_embeds(i)
++        self._steps[id(step)] = (
++            time.monotonic(),
++            step.total_num_scheduled_tokens,
++            embeds,
++        )
++
++    def choose_next_at(self, step: "SchedulerOutput") -> float | None:
++        """The time.monotonic() at which to choose what follows `step`, which runs.
++        None: now."""
++        late_ms = tuned("late_ms", self.late_ms)
++        if id(step) not in self._steps or late_ms <= 0:
++            return None
++        sent, num_tokens, embeds = self._steps[id(step)]
++        ms = num_tokens * self.ms_per_token + sum(
++            n * self.ms_per_embed.get(kind, 0.0) for kind, n in embeds.items()
++        )
++        if ms < self.MIN_MS:
++            return None
++        return max(sent, self._last_end) + (ms - max(late_ms, 0.08 * ms)) / 1000
++
++    def done(self, step: "SchedulerOutput") -> None:
++        """The output of `step` is here."""
++        now = time.monotonic()
++        start, self._last_end = self._last_end, now
++        if id(step) not in self._steps:
++            return
++        sent, num_tokens, embeds = self._steps.pop(id(step))
++        ms = (now - max(sent, start)) * 1000
++        if num_tokens < self.MIN_TOKENS and not embeds:
++            return
++        if not embeds:
++            self.ms_per_token = (self.ms_per_token + ms / num_tokens) / 2
++        elif len(embeds) == 1:
++            ((kind, n),) = embeds.items()
++            new = max(0.0, ms - num_tokens * self.ms_per_token) / n
++            self.ms_per_embed[kind] = (self.ms_per_embed.get(kind, new) + new) / 2
+diff --git a/vllm/v1/worker/ubatch_utils.py b/vllm/v1/worker/ubatch_utils.py
+index 23c0789ce..a19c7a2a9 100644
+--- a/vllm/v1/worker/ubatch_utils.py
++++ b/vllm/v1/worker/ubatch_utils.py
+@@ -1,7 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-import json
+-import os
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from typing import TypeAlias
+@@ -12,6 +10,7 @@ import torch
+ import vllm.envs as envs
+ from vllm.config import ParallelConfig
+ from vllm.distributed import get_ep_group
++from vllm.meow_tune import tuned
+ from vllm.platforms import current_platform
+ from vllm.utils.deep_gemm import set_num_sms as deep_gemm_set_num_sms
+ from vllm.utils.import_utils import has_deep_gemm
+@@ -140,19 +139,6 @@ def get_num_ubatches(parallel_config: ParallelConfig) -> int:
+ 
+ # E112: VLLM_MEOW_TUNE=<json file>, for tests (see the scheduler): its "dbo_min" in
+ # place of the prompt threshold. Change it only while no step runs: both ranks read it.
+-_MEOW_TUNE = os.environ.get("VLLM_MEOW_TUNE")
+-
+-
+-def _meow_dbo_min(default: int) -> int:
+-    if not _MEOW_TUNE:
+-        return default
+-    try:
+-        with open(_MEOW_TUNE) as f:
+-            return int(json.load(f).get("dbo_min", default))
+-    except (OSError, ValueError):
+-        return default
+-
+-
+ def check_ubatch_thresholds(
+     config: ParallelConfig, num_tokens: int, uniform_decode: bool
+ ) -> bool:
+@@ -161,7 +147,7 @@ def check_ubatch_thresholds(
+     if uniform_decode:
+         return num_tokens >= config.dbo_decode_token_threshold
+     else:
+-        return num_tokens >= _meow_dbo_min(config.dbo_prefill_token_threshold)
++        return num_tokens >= tuned("dbo_min", config.dbo_prefill_token_threshold)
+ 
+ 
+ # This pads the last ubatch slice out to the total number of tokens

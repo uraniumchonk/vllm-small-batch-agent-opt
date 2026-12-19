@@ -1,0 +1,161 @@
+From 075bcd62b258a3d9ce16b93587aaf06769ede528 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-17: reuse Glimmer spans separated by literal added
+ tokens under tokmemo
+
+VLLM_MEOW_TURN part "tokmemo" (patch E083): token ids of unchanged parts of a conversation are kept.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-17.
+---
+ vllm/meow_turn.py    | 74 ++++++++++++++++++++++++++++++++++++++++++++
+ vllm/renderers/hf.py | 23 +++++++++++++-
+ 2 files changed, 96 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/meow_turn.py b/vllm/meow_turn.py
+index fccd90908..907c60d19 100644
+--- a/vllm/meow_turn.py
++++ b/vllm/meow_turn.py
+@@ -10,6 +10,8 @@
+ #             tiktoken call per segment); the old messages are the same strings, so their ids come
+ #             from the memo. `tokenize_segment` is a pure function of (text, allow_special) for one
+ #             tokenizer, so the ids are the same by construction.
++#             Glimmer uses the same budget for spans between literal added tokens.
++#             Explicit truncation, offsets and automatic special tokens use HF.
+ #   inblock   an agent turn whose new tokens sit inside one 1088-token Mamba block runs as ONE
+ #             forward step instead of two. Upstream, Scheduler._mamba_block_aligned_split stops the
+ #             chunk at the prompt's tail checkpoint (floor((P-1)/64)*64) because
+@@ -49,6 +51,7 @@
+ #             the previous step's sample end. Logging only; outputs unchanged.
+ import functools
+ import os
++import re
+ import sys
+ import threading
+ import time
+@@ -235,6 +238,77 @@ class SegmentMemo:
+ _MEMO = SegmentMemo(TOKMEMO_MIN, TOKMEMO_BYTES)
+ 
+ 
++_CONTROL = re.compile(r"<\|[^|<>\s]+\|>")
++
++
++class GlimmerSegments:
++    """Encode groups of complete spans, cut immediately before an added token.
++
++    A literal added token with no whitespace rules isolates the text on both
++    sides before BPE. Keep the delimiter in the next group, so the encoder
++    handles its id. Grouping short spans keeps calls into HF infrequent and
++    makes the boundaries of the old prefix stable as the conversation grows.
++    """
++
++    def __init__(self, tokenizer, controls: frozenset[str], memo: SegmentMemo):
++        self._tokenizer = tokenizer
++        self._controls = controls
++        self._memo = memo
++        self._namespace = object()  # Never reuse ids across renderer instances.
++
++    @classmethod
++    def for_model(cls, model_type: str, tokenizer) -> "GlimmerSegments | None":
++        if not TOKMEMO or model_type != "muse_glimmer":
++            return None
++        backend = getattr(tokenizer, "backend_tokenizer", None)
++        if (
++            backend is None
++            or backend.normalizer is not None
++            or backend.encode_special_tokens
++            or getattr(tokenizer, "split_special_tokens", False)
++        ):
++            return None
++        controls = set()
++        for token in backend.get_added_tokens_decoder().values():
++            if (
++                not _CONTROL.fullmatch(token.content)
++                or token.lstrip
++                or token.rstrip
++                or token.single_word
++                or token.normalized
++                or not token.special
++            ):
++                return None
++            controls.add(token.content)
++        return cls(tokenizer, frozenset(controls), _MEMO) if controls else None
++
++    def encode(self, text: str, limit: int | None) -> list[int] | None:
++        """Return None for small requests and when HF must handle truncation."""
++        minimum = self._memo.min_chars
++        if len(text) < minimum:
++            return None
++        result: list[int] = []
++        start = 0
++        while start < len(text):
++            end = len(text)
++            for marker in _CONTROL.finditer(text, start + minimum):
++                if marker.group() in self._controls:
++                    end = marker.start()
++                    break
++            piece = text[start:end]
++            key = (self._namespace, False, piece)
++            ids = self._memo.get(key) if len(piece) >= minimum else None
++            if ids is None:
++                ids = self._tokenizer.encode(piece, add_special_tokens=False)
++                if len(piece) >= minimum:
++                    self._memo.put(key, ids)
++            if limit is not None and len(result) + len(ids) > limit:
++                return None
++            result.extend(ids)
++            start = end
++        return result
++
++
+ def memo_tokenize_segment(orig, memo: SegmentMemo | None = None):
+     """Wrap a tokenizer class's `tokenize_segment` with the segment memo."""
+     memo = _MEMO if memo is None else memo
+diff --git a/vllm/renderers/hf.py b/vllm/renderers/hf.py
+index 21e585a6f..b2e078237 100644
+--- a/vllm/renderers/hf.py
++++ b/vllm/renderers/hf.py
+@@ -21,7 +21,7 @@ import jinja2.sandbox
+ import torch
+ from typing_extensions import override
+ 
+-from vllm import envs
++from vllm import envs, meow_turn
+ from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
+ from vllm.inputs import EmbedsPrompt, TokensPrompt
+ from vllm.inputs.engine import MultiModalInput
+@@ -1157,6 +1157,24 @@ class BaseHfRenderer(BaseRenderer[_T]):
+ class HfRenderer(BaseHfRenderer[HfTokenizer]):
+     _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+ 
++    def _tokenize_prompt(
++        self, prompt: TextPrompt, params: TokenizeParams
++    ) -> TokensPrompt:
++        if (
++            self._glimmer_segments is not None
++            and not params.add_special_tokens
++            and params.truncate_prompt_tokens is None
++            and not params.return_token_offsets
++            and not prompt.get("multi_modal_data")
++            and not prompt.get("multi_modal_uuids")
++        ):
++            ids = self._glimmer_segments.encode(
++                prompt["prompt"], params.get_encode_kwargs().get("max_length")
++            )
++            if ids is not None:
++                return TokensPrompt(prompt_token_ids=ids, **prompt)
++        return super()._tokenize_prompt(prompt, params)
++
+     def __init__(
+         self,
+         config: VllmConfig,
+@@ -1164,6 +1182,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
+     ) -> None:
+         super().__init__(config, tokenizer)
+ 
++        self._glimmer_segments = meow_turn.GlimmerSegments.for_model(
++            getattr(config.model_config.hf_config, "model_type", ""), self.tokenizer
++        )
+         self.use_unified_vision_chunk = getattr(
+             config.model_config.hf_config, "use_unified_vision_chunk", False
+         )

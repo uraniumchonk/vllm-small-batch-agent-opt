@@ -1,0 +1,86 @@
+From 524ac4c223a1ba13268199234797d40e948c1abf Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-09: Glimmer reads images on this tree; a JSON schema
+ binds when the answer opens after reasoning
+
+The processor settings per modality, which PR #75696 takes from a base class this tree does not have. The
+structured-output gate opens at "to=user"; a tool message stays free of the schema.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-09.
+---
+ vllm/model_executor/models/muse_glimmer.py | 16 ++++++++++++++++
+ vllm/parser/muse.py                        | 18 +++++++++++++++---
+ 2 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/vllm/model_executor/models/muse_glimmer.py b/vllm/model_executor/models/muse_glimmer.py
+index 56e4388ee..6b655ee78 100644
+--- a/vllm/model_executor/models/muse_glimmer.py
++++ b/vllm/model_executor/models/muse_glimmer.py
+@@ -287,6 +287,22 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+     def get_hf_processor(self, **kwargs: object) -> MuseGlimmerProcessor:
+         return self.ctx.get_hf_processor(MuseGlimmerProcessor, **kwargs)
+ 
++    def _get_effective_mm_processor_kwargs(
++        self, mm_kwargs: Mapping[str, object]
++    ) -> dict[str, dict[str, Any]]:
++        """Settings each modality ends up with: the processor's own, then the
++        configured and the given ones (PR #75696 finds this on its base class)."""
++        processor = self.get_hf_processor()
++        effective = {}
++        for scope, part in (
++            ("images_kwargs", processor.image_processor),
++            ("videos_kwargs", processor.video_processor),
++        ):
++            given = self.ctx.get_hf_processor_kwargs(processor, mm_kwargs, scope=scope)
++            own = {key: getattr(part, key, None) for key in part.valid_kwargs.__annotations__}
++            effective[scope] = own | {k: v for k, v in given.items() if v is not None}
++        return effective
++
+     def get_video_compression_ratio(self) -> tuple[int, int]:
+         hf_config = self.get_hf_config()
+         vision_config = getattr(hf_config, "vision_config", None)
+diff --git a/vllm/parser/muse.py b/vllm/parser/muse.py
+index 8245bfb7b..b94e9abf7 100644
+--- a/vllm/parser/muse.py
++++ b/vllm/parser/muse.py
+@@ -283,15 +283,27 @@ class MuseParser(ParserEngine):
+     def is_reasoning_end_streaming(
+         self, input_ids: Sequence[int], delta_ids: Iterable[int]
+     ) -> bool:
++        """meow: only the structured-output gate asks this (the streamed parse goes by the engine's own state).
++        A schema describes the answer, so `to=user` opens it. A tool message stays free: its body is ATEM, and a
++        JSON grammar there would break the call."""
+         pos = len(input_ids)
+         start = max(pos - len(list(delta_ids)), 0)
+         while (pos := rfind_tokens(input_ids, self._message_ids, start, pos)) >= 0:
+-            if self._header_ends_reasoning(input_ids, pos):
++            if self._route_at(input_ids, pos) == ("CONTENT_HEADER", "user"):
+                 return True
+         return False
+ 
+     def _header_ends_reasoning(self, input_ids: Sequence[int], pos: int) -> bool | None:
+         """True for a tool message, False for another role's message, else None."""
++        route = self._route_at(input_ids, pos)
++        if route is None:
++            return False
++        return True if route[0] == "TOOL_HEADER" else None
++
++    def _route_at(
++        self, input_ids: Sequence[int], pos: int
++    ) -> tuple[str, str | None] | None:
++        """Route of the message whose `<|message|>` is at `pos`; None for another role's."""
+         start = max(pos - _MAX_HEADER_TOKENS, 0)
+         boundary = rfind_tokens(input_ids, self._boundary_ids, start, pos)
+         begin = boundary + 1 if boundary >= 0 else start
+@@ -301,8 +313,8 @@ class MuseParser(ParserEngine):
+             and input_ids[boundary] == self._start_id
+             and not header.startswith("assistant")
+         ):
+-            return False
+-        return True if _route_header(header)[0] == "TOOL_HEADER" else None
++            return None
++        return _route_header(header)
+ 
+     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
+         return []

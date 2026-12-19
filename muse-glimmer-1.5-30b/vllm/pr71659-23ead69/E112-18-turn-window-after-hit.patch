@@ -1,0 +1,103 @@
+From 5cc961548f7d0abeb29f7db0f1b43fc886e0bddb Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-18: a turn that starts from a hit and answers briefly
+ leaves its window too
+
+The spare cells before the window are kept when the request has them; after a hit and an answer of less than
+two cells it never had the drafter's, and the whole window was left out.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-18.
+---
+ vllm/v1/core/single_type_kv_cache_manager.py | 36 +++++++++++++-------
+ 1 file changed, 24 insertions(+), 12 deletions(-)
+
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 8db472711..875f5cd64 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -1474,24 +1474,29 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+                 first = end - need
+                 if partial_hits:
+                     # The window ends inside a block, and needs that block too. A
+-                    # prompt may go on one cell before the boundary (`TailIndex`).
++                    # prompt may go on a cell before the boundary (`TailIndex`).
+                     end = cdiv(aligned, block_size)
+-                    reach = manager_config.params.sliding_window - 1 + alignment_tokens
++                    reach = manager_config.params.sliding_window - 1
++                    reach += cls.SPARE_CELLS * alignment_tokens
+                     first = max(0, aligned - reach) // block_size
+                 for j in range(max(start_block, first), min(end_block, end)):
+                     mask[j - start_block] = True
+ 
+         return mask
+ 
+-    def _turn_window_start(self, done: int, end: int) -> int:
++    SPARE_CELLS = 1
++    """E112: cells of `hash_block_size` tokens kept before a window, for a prompt
++    that parts from the cached text in the last full cell (`TailIndex`)."""
++
++    def _turn_window_start(self, done: int, end: int, spare: int = 0) -> int:
+         """First block a later request needs to resume at block `end`, or with
+-        `keeps_tails` at the last hash boundary up to `done`."""
++        `keeps_tails` at the last hash boundary up to `done`; or `spare` cells
++        before, where it parts from the text in the last ones (`TailIndex`)."""
+         params = self.manager_config.params
+         assert isinstance(params, SlidingWindowManager.Params)
+         if self.keeps_tails:
+-            # ... or one cell before it (`TailIndex`)
+             unit = self.block_pool.hash_block_size
+-            reach = params.sliding_window - 1 + unit
++            reach = params.sliding_window - 1 + spare * unit
+             return max(0, done // unit * unit - reach) // self.block_size
+         return max(0, end - cdiv(params.sliding_window - 1, self.block_size))
+ 
+@@ -1524,6 +1529,12 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         first = self._turn_window_start(done, end)
+         if end > len(blocks) or any(b.is_null for b in blocks[first:end]):
+             return  # part of the window is gone, and no hit could use the rest
++        if self.keeps_tails:
++            # What the request has of the spare cells: after a hit and a short
++            # answer, the blocks before its own window were never there.
++            spare = self._turn_window_start(done, end, self.SPARE_CELLS)
++            while first > spare and not blocks[first - 1].is_null:
++                first -= 1
+         for i in range(first, end):
+             # A block may be cached for a part only (`TailIndex`), from the time
+             # when the prompt or a turn before ended inside it.
+@@ -1564,7 +1575,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+             # and the block the prompt ends in, which the answer may have filled
+             prompt_end = request.num_prompt_tokens // self.block_size
+             prompt_first = self._turn_window_start(
+-                request.num_prompt_tokens, prompt_end
++                request.num_prompt_tokens, prompt_end, self.SPARE_CELLS
+             )
+             prompt_last = min(prompt_end + 1, end)
+         mine = dict.fromkeys(
+@@ -1734,11 +1745,12 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
+             self.block_pool.free_blocks(freed)
+         self._num_null_prefix_blocks[request_id] = max(start, last_block)
+ 
+-    def _turn_window_start(self, done: int, end: int) -> int:
++    SPARE_CELLS = 2  # the request may also be shorter by what follows the cell
++
++    def _turn_window_start(self, done: int, end: int, spare: int = 0) -> int:
+         # The next turn is longer than `done`; see `find_longest_cache_hit`.
+         reach = self.sliding_window_reach(self.manager_config)
+-        if self.keeps_tails:  # it may go on up to two cells before (`TailIndex`)
+-            reach += 2 * self.block_pool.hash_block_size
++        reach += spare * self.block_pool.hash_block_size
+         return min(end, max(0, done + 1 - reach) // self.block_size)
+ 
+     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+@@ -1845,8 +1857,8 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
+         # retention keeps just the boundary tails.
+         num_retained_tokens = cls.sliding_window_reach(manager_config)
+         if manager_config.params.partial_hits:
+-            # it may go on up to two cells before the boundary (`TailIndex`)
+-            num_retained_tokens += 2 * alignment_tokens
++            # it may go on a little before the boundary (`TailIndex`)
++            num_retained_tokens += cls.SPARE_CELLS * alignment_tokens
+         mask = [False] * (end_block - start_block)
+         for boundary_tokens in reachable_boundaries:
+             hit_tokens = boundary_tokens // alignment_tokens * alignment_tokens

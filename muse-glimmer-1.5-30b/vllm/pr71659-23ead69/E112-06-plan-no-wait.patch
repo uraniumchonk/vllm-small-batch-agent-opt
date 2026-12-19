@@ -1,0 +1,521 @@
+From 09c2b4daadebe3f25ffbee5cb66acefde3e72e83 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-06: FlashInfer decode plans without waiting for the GPU,
+ for several groups and a window
+
+VLLM_MEOW_PLAN_NO_WAIT=1 (meow_nowait.py), successor of E052 for a target with several attention groups:
+plans are cached on the GPU per tuple of page counts (capped at the window), and one kernel picks the plan
+that fits the true lengths. The slack per request is the drafts of its last two steps.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-06.
+---
+ vllm/v1/attention/backends/flashinfer.py  |  80 ++++++
+ vllm/v1/attention/backends/meow_nowait.py | 307 ++++++++++++++++++++++
+ vllm/v1/worker/gpu/model_runner.py        |  46 +++-
+ 3 files changed, 421 insertions(+), 12 deletions(-)
+ create mode 100644 vllm/v1/attention/backends/meow_nowait.py
+
+diff --git a/vllm/v1/attention/backends/flashinfer.py b/vllm/v1/attention/backends/flashinfer.py
+index dc1d09776..be3449b98 100755
+--- a/vllm/v1/attention/backends/flashinfer.py
++++ b/vllm/v1/attention/backends/flashinfer.py
+@@ -68,6 +68,7 @@ from vllm.utils.torch_utils import (
+     nvfp4_kv_cache_full_dim,
+     nvfp4_split_data_scale,
+ )
++from vllm.v1.attention.backends import meow_nowait as _meow_nowait
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+     AttentionCGSupport,
+@@ -1057,6 +1058,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+         # plan() fills the wrapper's page-locked buffer and copies it to the
+         # GPU asynchronously, so it must not run again before that copy has.
+         self._plan_copied = torch.cuda.Event(blocking=True)
++        self._meow_nowait: _meow_nowait.NoWait | None = None
+ 
+         if envs.VLLM_BATCH_INVARIANT:
+             self.decode_fixed_split_size = 2048
+@@ -1966,6 +1968,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+             ):
+                 # No speculative token accounting, so the upper bound is exact.
+                 seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
++            elif _meow_nowait.ON and self._meow_plan_no_wait(
++                attn_metadata,
++                common_attn_metadata,
++                decode_with_flashinfer_trtllm_api or use_mm_prefix,
++            ):
++                return attn_metadata
+             else:
+                 with gpu_sync_allowed():
+                     seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
+@@ -2364,6 +2372,78 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+             self._plan_copied.record()
+         return attn_metadata
+ 
++    def _meow_plan_no_wait(
++        self,
++        attn_metadata: FlashInferMetadata,
++        cm: CommonAttentionMetadata,
++        other_path: bool,
++    ) -> bool:
++        """E112: finish a pure decode step that replays a captured graph without the
++        GPU sync (meow_nowait.py). False: nothing was changed, take the stock path."""
++        num_reqs, num_tokens = attn_metadata.num_decodes, attn_metadata.num_decode_tokens
++        wrapper = None
++        if _meow_nowait.SLACK is None:
++            why = "not_real_step"
++        elif (
++            other_path
++            or self.use_dcp
++            or not self.use_fa2_native_decode
++            or self.nvfp4_trtllm
++            or not self.enable_cuda_graph
++            or cm.seq_lens_cpu_upper_bound is None
++        ):
++            why = "path"
++        elif attn_metadata.num_prefills or not num_reqs or num_reqs != cm.num_reqs:
++            why = "prefill"
++        elif num_tokens > self._decode_cudagraph_max_bs or num_tokens % num_reqs:
++            why = "shape"
++        else:
++            q_len = num_tokens // num_reqs
++            wrapper = self._decode_wrappers_cudagraph.get((num_reqs, q_len))
++            if (
++                wrapper is None
++                or getattr(wrapper, "vllm_first_call", True)
++                or wrapper._backend != "fa2"
++            ):
++                why = "not_planned"
++            else:
++                if self._meow_nowait is None:
++                    self._meow_nowait = _meow_nowait.NoWait(
++                        self.device, self.max_num_reqs, f"window {self.window_left}"
++                    )
++                indptr = self.paged_kv_indptr.gpu[: num_reqs + 1]
++                why = self._meow_nowait.build(
++                    wrapper,
++                    q_len,
++                    cm.seq_lens_cpu_upper_bound[:num_reqs].numpy(),
++                    cm.seq_lens,
++                    indptr,
++                    self.paged_kv_last_page_len.gpu,
++                    dict(
++                        num_qo_heads=self.num_qo_heads,
++                        num_kv_heads=self.num_kv_heads,
++                        head_dim=self.head_dim,
++                        page_size=self.page_size,
++                        window_left=self.window_left,
++                        fixed_split_size=self.decode_fixed_split_size,
++                        disable_split_kv=self.disable_split_kv,
++                    ),
++                )
++        if why is not None:
++            _meow_nowait.count("stock_" + why)
++            return False
++        # As in _compute_flashinfer_kv_metadata; the kernel reads indptr on the GPU.
++        _copy_page_indices_kernel[(num_reqs,)](
++            self.paged_kv_indices,
++            cm.block_table_tensor,
++            cm.block_table_tensor.stride(0),
++            indptr,
++            BLOCK_SIZE=1024,
++        )
++        attn_metadata.decode = FIDecode(wrapper=wrapper)
++        _meow_nowait.count("fast")
++        return True
++
+     def update_draft_decode_metadata(self, _metadata: FlashInferMetadata) -> None:
+         pass
+ 
+diff --git a/vllm/v1/attention/backends/meow_nowait.py b/vllm/v1/attention/backends/meow_nowait.py
+new file mode 100644
+index 000000000..2ca19857d
+--- /dev/null
++++ b/vllm/v1/attention/backends/meow_nowait.py
+@@ -0,0 +1,307 @@
++# SPDX-License-Identifier: Apache-2.0
++"""FlashInfer decode plans made without waiting for the GPU (E112).
++
++Off unless VLLM_MEOW_PLAN_NO_WAIT=1. Successor of E052 for a target with several attention
++groups and a sliding window.
++
++With speculative decoding the CPU knows an upper bound U of each request's KV length; the true
++length is U minus the drafts rejected in the steps it has no results of yet. The stock builder
++waits for the GPU (`seq_lens.cpu()`), then plans each attention group while the GPU is idle.
++
++A FlashInfer fa2 plan is a function of the page count of each request, capped at the pages of the
++window (PrefillSplitQOKVIndptr, flashinfer/data/include/flashinfer/attention/scheduler.cuh). So:
++  1. each request has one possible page count, or two when [U - slack, U] crosses a page;
++  2. the plan of every combination is looked up in a cache of plans that stays on the GPU, and
++     planned into a free slot on a miss;
++  3. one kernel reads the true lengths, writes paged_kv_indptr and paged_kv_last_page_len and
++     copies the plan that fits into the int workspace the captured graph reads.
++A flag records a true page count outside the two; the CPU reads it a step later without waiting,
++logs an error and goes back to the stock path.
++"""
++
++import collections
++import os
++
++import numpy as np
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++
++ON = os.environ.get("VLLM_MEOW_PLAN_NO_WAIT", "0") == "1"
++# Per request of the step being built (padding included): the most tokens U may lie above the
++# true length. Set by the model runner around the target's metadata build of a real step.
++SLACK: np.ndarray | None = None
++
++MAX_COMBOS = 16
++NUM_SLOTS = 48  # plans kept per wrapper; a step uses at most MAX_COMBOS of them
++RING = 4  # staged parameter sets; the steps in flight use at most two
++LOG_EVERY = 2000
++STATS: collections.Counter = collections.Counter()
++
++# PrefillPlanInfo::ToVector (scheduler.cuh)
++_PBS, _ROWS, _ROWS_OFF, _TILE_Q, _RQ_OFF, _QO_OFF, _KV_OFF, _MERGE_OFF, _O_OFF, _KCS_OFF = range(10)
++_MASK_OFF, _CG, _SPLIT = 12, 13, 14
++
++
++def plan_words(info: tuple[int, ...], batch_size: int) -> int:
++    """int32 words of the int workspace a plan fills."""
++    pbs = info[_PBS]
++    ends = [
++        info[_RQ_OFF] + 4 * pbs,
++        info[_QO_OFF] + 4 * pbs,
++        info[_KV_OFF] + 4 * pbs,
++        info[_O_OFF] + 4 * (batch_size + 1),
++        info[_KCS_OFF] + 4,
++    ]
++    if info[_CG]:
++        ends += [info[_ROWS_OFF] + 4, info[_MASK_OFF] + pbs]
++    if info[_SPLIT]:
++        ends.append(info[_MERGE_OFF] + 4 * (info[_ROWS] + 1))
++    return (max(ends) + 3) // 4
++
++
++def candidates(upper: np.ndarray, slack: np.ndarray, page_size: int):
++    """(lowest pages, highest pages, requests where they differ), or None."""
++    if int(slack.max()) >= page_size:
++        return None
++    hi = (upper + (page_size - 1)) // page_size
++    lo = (np.maximum(upper - slack, 0) + (page_size - 1)) // page_size
++    split = np.flatnonzero(hi != lo)
++    if (1 << len(split)) > MAX_COMBOS:
++        return None
++    return lo, hi, split
++
++
++@triton.jit(do_not_specialize=["num_reqs", "slot_words", "span_words"])
++def _select_plan_kernel(
++    seq_lens_ptr,
++    params_ptr,
++    indptr_ptr,
++    last_ptr,
++    flag_ptr,
++    slots_ptr,
++    workspace_ptr,
++    num_reqs,
++    slot_words,
++    span_words,
++    PAGE_SIZE: tl.constexpr,
++    BLOCK_R: tl.constexpr,
++    BLOCK_W: tl.constexpr,
++):
++    offs = tl.arange(0, BLOCK_R)
++    real = offs < num_reqs
++    seq_lens = tl.load(seq_lens_ptr + offs, mask=real, other=0)
++    pages = (seq_lens + PAGE_SIZE - 1) // PAGE_SIZE
++    last = seq_lens % PAGE_SIZE
++    last = tl.where((last == 0) & (seq_lens != 0), PAGE_SIZE, last)
++    tl.store(last_ptr + offs, last, mask=real)
++    tl.store(indptr_ptr + 1 + offs, tl.cumsum(pages, axis=0), mask=real)
++    tl.store(indptr_ptr + offs, tl.zeros([BLOCK_R], dtype=tl.int32), mask=offs == 0)
++    lo = tl.load(params_ptr + offs, mask=real, other=0)
++    hi = tl.load(params_ptr + BLOCK_R + offs, mask=real, other=0)
++    bit = tl.load(params_ptr + 2 * BLOCK_R + offs, mask=real, other=-1)
++    wrong = real & ((pages < lo) | (pages > hi))
++    picked = tl.where(real & (bit >= 0) & (pages == hi), 1 << tl.maximum(bit, 0), 0)
++    combo = tl.sum(picked, axis=0)
++    num_wrong = tl.sum(wrong.to(tl.int32), axis=0)
++    tl.store(flag_ptr, tl.maximum(tl.load(flag_ptr), tl.minimum(num_wrong, 1)))
++    src = slots_ptr + tl.load(params_ptr + 3 * BLOCK_R + combo) * slot_words
++    for i in tl.range(0, span_words, BLOCK_W):
++        w = i + tl.arange(0, BLOCK_W)
++        inside = w < span_words
++        tl.store(workspace_ptr + w, tl.load(src + w, mask=inside), mask=inside)
++
++
++class _WrapperPlans:
++    """The plans of one captured decode wrapper."""
++
++    def __init__(self, wrapper, num_reqs: int, q_len: int, args: dict) -> None:
++        self.wrapper, self.num_reqs = wrapper, num_reqs
++        self.info = tuple(int(v) for v in wrapper._plan_info)
++        self.words = plan_words(self.info, num_reqs)
++        self.slot_words = -(-self.words // 64) * 64 + 64
++        device = wrapper._int_workspace_buffer.device
++        shape = (NUM_SLOTS, self.slot_words * 4)
++        self.slots = torch.zeros(shape, dtype=torch.uint8, device=device)
++        self.pins = torch.zeros(shape, dtype=torch.uint8, pin_memory=True)
++        self.copied: list[torch.cuda.Event | None] = [None] * NUM_SLOTS
++        self.cache: collections.OrderedDict[bytes, int] = collections.OrderedDict()
++        self.workspace_words = wrapper._int_workspace_buffer.view(torch.int32)
++        self.slots_words = self.slots.view(torch.int32)
++        window_left, page = args["window_left"], args["page_size"]
++        self.window_pages = (
++            None
++            if window_left < 0
++            else -(-(window_left + self.info[_TILE_Q]) // page)
++        )
++        # What flashinfer's fast_decode_plan passes for the fa2 backend; the planner takes the
++        # page counts from indptr and never reads the lengths.
++        self.head = (
++            torch.arange(num_reqs + 1, dtype=torch.int32) * q_len,
++        )
++        self.tail = (
++            torch.zeros(num_reqs, dtype=torch.int32),
++            num_reqs * q_len,
++            num_reqs,
++            args["num_qo_heads"],
++            args["num_kv_heads"],
++            page,
++            True,
++            args["head_dim"],
++            args["head_dim"],
++            q_len > 1,
++            window_left,
++            args["fixed_split_size"],
++            args["disable_split_kv"],
++            0,
++            q_len,
++            True,
++        )
++
++    def slot_for(self, pages: np.ndarray) -> int:
++        """The slot that holds the plan of these page counts, or -1."""
++        if self.window_pages is not None:
++            key = np.minimum(pages, self.window_pages).tobytes()
++        else:
++            key = pages.tobytes()
++        slot = self.cache.get(key)
++        if slot is not None:
++            self.cache.move_to_end(key)
++            return slot
++        if len(self.cache) < NUM_SLOTS:
++            slot = len(self.cache)
++        else:
++            _, slot = self.cache.popitem(last=False)
++        event = self.copied[slot]
++        if event is None:
++            event = self.copied[slot] = torch.cuda.Event()
++        elif not event.query():
++            event.synchronize()
++            STATS["pin_waits"] += 1
++        indptr = np.zeros(self.num_reqs + 1, dtype=np.int32)
++        np.cumsum(pages, out=indptr[1:])
++        wrapper = self.wrapper
++        info = wrapper._cached_module.plan(
++            wrapper._float_workspace_buffer,
++            self.slots[slot],
++            self.pins[slot],
++            *self.head,
++            torch.from_numpy(indptr),
++            *self.tail,
++        )
++        STATS["plans"] += 1
++        if tuple(int(v) for v in info) != self.info:
++            STATS["plan_info_differs"] += 1
++            return -1
++        event.record()
++        self.cache[key] = slot
++        return slot
++
++
++class NoWait:
++    """One per metadata builder of the target."""
++
++    def __init__(self, device: torch.device, max_num_reqs: int, name: str) -> None:
++        self.device, self.name = device, name
++        self.block = max(16, triton.next_power_of_2(max_num_reqs))
++        size = 3 * self.block + MAX_COMBOS
++        self.params = torch.zeros(size, dtype=torch.int32, device=device)
++        self.staged = [
++            torch.zeros(size, dtype=torch.int32, pin_memory=True) for _ in range(RING)
++        ]
++        self.staged_np = [t.numpy() for t in self.staged]
++        self.done = [torch.cuda.Event() for _ in range(RING)]
++        self.used = [False] * RING
++        self.turn = 0
++        self.flag = torch.zeros(1, dtype=torch.int32, device=device)
++        self.flag_cpu = torch.zeros(RING, dtype=torch.int32, pin_memory=True)
++        self.enabled = True
++        self.plans: dict[int, _WrapperPlans] = {}
++
++    def _check(self, turn: int) -> None:
++        if int(self.flag_cpu[turn]) and self.enabled:
++            self.enabled = False
++            STATS["wrong_pages"] += 1
++            logger.error(
++                "plan-without-wait (%s): a request's page count was outside its candidates, so "
++                "the steps since the last check read a wrong plan. Back to the stock path. %s",
++                self.name,
++                dict(STATS),
++            )
++
++    def build(
++        self,
++        wrapper,
++        q_len: int,
++        upper: np.ndarray,
++        seq_lens: torch.Tensor,
++        indptr: torch.Tensor,
++        last_page_len: torch.Tensor,
++        args: dict,
++    ) -> str | None:
++        """Queue the selection for this step; None when done, else why not."""
++        turn = self.turn
++        if self.used[turn]:
++            if not self.done[turn].query():
++                self.done[turn].synchronize()
++                STATS["ring_waits"] += 1
++            self._check(turn)
++        if not self.enabled:
++            return "off"
++        assert SLACK is not None
++        num_reqs, page = len(upper), args["page_size"]
++        cand = candidates(upper, SLACK[:num_reqs], page)
++        if cand is None:
++            return "candidates"
++        lo, hi, split = cand
++        plans = self.plans.get(id(wrapper))
++        if plans is None:
++            plans = self.plans[id(wrapper)] = _WrapperPlans(wrapper, num_reqs, q_len, args)
++            logger.info(
++                "plan-without-wait (%s): %d requests x %d rows, plan %d B, window pages %s, %s",
++                self.name, num_reqs, q_len, plans.words * 4, plans.window_pages, plans.info,
++            )
++        block, staged = self.block, self.staged_np[turn]
++        staged[:num_reqs] = lo
++        staged[block : block + num_reqs] = hi
++        staged[2 * block : 3 * block] = -1
++        staged[2 * block + split] = np.arange(len(split))
++        for combo in range(1 << len(split)):
++            pages = lo.copy()
++            for j, i in enumerate(split):
++                if (combo >> j) & 1:
++                    pages[i] = hi[i]
++            slot = plans.slot_for(pages)
++            if slot < 0:
++                return "plan_info"
++            staged[3 * block + combo] = slot
++        self.params.copy_(self.staged[turn], non_blocking=True)
++        _select_plan_kernel[(1,)](
++            seq_lens,
++            self.params,
++            indptr,
++            last_page_len,
++            self.flag,
++            plans.slots_words,
++            plans.workspace_words,
++            num_reqs,
++            plans.slot_words,
++            plans.words,
++            PAGE_SIZE=page,
++            BLOCK_R=block,
++            BLOCK_W=1024,
++        )
++        self.flag_cpu[turn : turn + 1].copy_(self.flag, non_blocking=True)
++        self.done[turn].record()
++        self.used[turn] = True
++        self.turn = (turn + 1) % RING
++        return None
++
++
++def count(key: str) -> None:
++    STATS[key] += 1
++    if key == "fast" and STATS["fast"] % LOG_EVERY == 1:
++        logger.info("plan-without-wait: %s", dict(STATS))
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index d5a32f8e9..4963f45e6 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -82,6 +82,7 @@ from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
+ from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
++from vllm.v1.attention.backends import meow_nowait as _meow_nowait
+ from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
+ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+@@ -322,6 +323,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.encoder_cache = EncoderCache()
+         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
+ 
++        self._meow_last_drafts = np.zeros(
++            (2, vllm_config.scheduler_config.max_num_seqs), dtype=np.int32
++        )
+         self.num_speculative_steps = vllm_config.num_speculative_tokens
+         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
+         use_dense_all_token_ids = (
+@@ -2270,18 +2274,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
+                     for groups in attn_groups
+                 ]
+-            attn_metadata = self.model_state.prepare_attn(
+-                input_batch,
+-                batch_desc.cg_mode,
+-                block_tables,
+-                slot_mappings,
+-                attn_groups,
+-                self.kv_cache_config,
+-                # FULL replay reads capture-time metadata buffers. Re-stage them
+-                # from the zeroed dummy block tables instead of retaining state
+-                # indices from the previous real batch.
+-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+-            )
++            if _meow_nowait.ON and not dummy_run:
++                _meow_nowait.SLACK = self._meow_length_slack(input_batch)
++            try:
++                attn_metadata = self.model_state.prepare_attn(
++                    input_batch,
++                    batch_desc.cg_mode,
++                    block_tables,
++                    slot_mappings,
++                    attn_groups,
++                    self.kv_cache_config,
++                    # FULL replay reads capture-time metadata buffers. Re-stage them
++                    # from the zeroed dummy block tables instead of retaining state
++                    # indices from the previous real batch.
++                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
++                )
++            finally:
++                _meow_nowait.SLACK = None
+ 
+         input_ids = input_batch.input_ids
+         inputs_embeds = None
+@@ -2692,6 +2701,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self._meow_step_rec = None
+         return async_output
+ 
++    def _meow_length_slack(self, input_batch: InputBatch) -> np.ndarray:
++        """How far each request's CPU length bound may lie above its true length: the
++        drafts of the last two steps it took part in, whose results the scheduler may
++        not have had (at most two steps are in flight)."""
++        n, rows = input_batch.num_reqs, input_batch.idx_mapping_np
++        last = self._meow_last_drafts
++        slack = np.zeros(input_batch.num_reqs_after_padding, dtype=np.int32)
++        slack[:n] = last[0, rows] + last[1, rows]
++        drafts = input_batch.num_draft_tokens_per_req
++        last[1, rows] = last[0, rows]
++        last[0, rows] = 0 if drafts is None else drafts
++        return slack
++
+     def _get_num_drafted_and_verified(
+         self, input_batch: InputBatch
+     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:

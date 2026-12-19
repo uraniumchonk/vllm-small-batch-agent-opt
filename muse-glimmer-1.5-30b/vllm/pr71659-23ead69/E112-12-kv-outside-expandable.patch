@@ -1,0 +1,45 @@
+From 9a0712505e02139a90e7f05d626491c524836010 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-12: the KV cache lies outside expandable segments when
+ LMCache opens it through CUDA IPC
+
+With PYTORCH_ALLOC_CONF=expandable_segments:True the import in the LMCache server failed with
+"pidfd_getfd: Operation not permitted".
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-12.
+---
+ vllm/v1/worker/gpu_worker.py | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index d4384c162..6d36920da 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -26,8 +26,10 @@ from vllm.config import (
+     update_config,
+ )
+ from vllm.config.compilation import CompilationMode
++from vllm.config.kv_transfer import KVCacheAccess
+ from vllm.config.profiler import validate_profile_prefix
+ from vllm.device_allocator import get_mem_allocator_instance
++from vllm.device_allocator.alloc_conf import non_expandable_allocations
+ from vllm.distributed import (
+     ensure_model_parallel_initialized,
+     init_distributed_environment,
+@@ -1005,6 +1007,15 @@ class Worker(WorkerBase):
+                 mem_pool_context = get_kv_transfer_group().get_mem_pool_context()
+                 if mem_pool_context is not None:
+                     allocation_context = mem_pool_context
++            # E112: LMCache opens the KV cache through legacy CUDA IPC, which cannot
++            # export memory of expandable segments to an unrelated process.
++            transfer = self.vllm_config.kv_transfer_config
++            if (
++                isinstance(allocation_context, nullcontext)
++                and transfer is not None
++                and KVCacheAccess.LEGACY_IPC in transfer.kv_cache_access()
++            ):
++                allocation_context = non_expandable_allocations()
+ 
+         # Offload KV-init state, except on XPU, whose outermost pool would win.
+         runtime_pool = (

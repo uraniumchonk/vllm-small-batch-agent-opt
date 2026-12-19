@@ -1,0 +1,56 @@
+From ca9b14e9e01ac835f55e8ddc116c5fa869a4b971 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-02: muse parser: a prompt that opens the answer counts
+ as past reasoning
+
+A chat template that writes "to=user" itself leaves no reasoning to wait for. A last tool parameter without
+its closing tag keeps its value.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-02.
+---
+ vllm/parser/muse.py | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/parser/muse.py b/vllm/parser/muse.py
+index f33e8ca92..8245bfb7b 100644
+--- a/vllm/parser/muse.py
++++ b/vllm/parser/muse.py
+@@ -55,7 +55,8 @@ _INVOKE_RE = re.compile(
+     r'<atem:invoke\b[^<>]*?\bname="([^"]+)"[^<>]*>(.*?)</atem:invoke>', re.DOTALL
+ )
+ _PARAMETER_RE = re.compile(
+-    r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)</atem:parameter>',
++    # meow: the model sometimes leaves the last parameter open; it then ends with its invoke.
++    r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)(?:</atem:parameter>|\n?\Z)',
+     re.DOTALL,
+ )
+ _INVOKE_END = "</atem:invoke>"
+@@ -258,6 +259,8 @@ class MuseParser(ParserEngine):
+         )
+ 
+     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
++        if self._opens_answer(input_ids):
++            return True
+         pos = len(input_ids)
+         while (pos := rfind_tokens(input_ids, self._message_ids, stop=pos)) >= 0:
+             ended = self._header_ends_reasoning(input_ids, pos)
+@@ -265,6 +268,18 @@ class MuseParser(ParserEngine):
+                 return ended
+         return False
+ 
++    def _opens_answer(self, input_ids: Sequence[int]) -> bool:
++        """meow: our chat template opens `to=user<|message|>` itself when thinking is off. The answer then
++        streams as content at once, and a JSON schema applies from its first token."""
++        if not input_ids or input_ids[-1] not in self._message_ids:
++            return False
++        end = len(input_ids) - 1
++        begin = rfind_tokens(input_ids, (self._start_id,), max(end - _MAX_HEADER_TOKENS, 0), end)
++        if begin < 0:
++            return False
++        header = self.model_tokenizer.decode(list(input_ids[begin + 1 : end]))
++        return header.startswith("assistant") and _route_header(header) == ("CONTENT_HEADER", "user")
++
+     def is_reasoning_end_streaming(
+         self, input_ids: Sequence[int], delta_ids: Iterable[int]
+     ) -> bool:

@@ -1,0 +1,518 @@
+From 7ad10932f0cbbbf4de7d8f05bacac16b7ece5552 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:30:00 +0800
+Subject: [PATCH] E112-26: a long conversation's next turn reuses the last
+ one's host work
+
+VLLM_MEOW_TURN part "hostmemo" (off unless named). Same results, less time before the step: block hashes of the
+longest beginning shared with an earlier prompt are taken from it (tokens, lookahead, cache salt and multimodal
+items are compared); the tokenizer memo hands out the ids with their int32 array; the server's own chat template
+is compiled outside jinja2's sandbox; no list of all ids per new request for LMCache's statistics.
+
+Card: muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md, E112-26.
+---
+ .../launchers/api_server/app_state.py         |   2 +
+ vllm/meow_lmcgate.py                          |  13 +-
+ vllm/meow_turn.py                             | 120 +++++++++++++++--
+ vllm/renderers/base.py                        |   8 +-
+ vllm/v1/core/kv_cache_utils.py                |  31 ++++-
+ vllm/v1/core/meow_hash_memo.py                | 125 ++++++++++++++++++
+ vllm/v1/engine/core_client.py                 |   5 +-
+ 7 files changed, 285 insertions(+), 19 deletions(-)
+ create mode 100644 vllm/v1/core/meow_hash_memo.py
+
+diff --git a/vllm/entrypoints/launchers/api_server/app_state.py b/vllm/entrypoints/launchers/api_server/app_state.py
+index 6edc1852b..86af2a37a 100644
+--- a/vllm/entrypoints/launchers/api_server/app_state.py
++++ b/vllm/entrypoints/launchers/api_server/app_state.py
+@@ -6,6 +6,7 @@ from typing import cast
+ 
+ from starlette.datastructures import State
+ 
++from vllm import meow_turn
+ from vllm.engine.protocol import EngineClient
+ from vllm.entrypoints.common.cli_args import resolve_default_chat_template_kwargs
+ from vllm.entrypoints.mcp.tool_server import init_tool_server
+@@ -65,6 +66,7 @@ async def init_app_state(
+     state.vllm_config = vllm_config
+     state.args = args
+     resolved_chat_template = load_chat_template(args.chat_template)
++    meow_turn.trust_template(resolved_chat_template)
+     default_chat_template_kwargs = resolve_default_chat_template_kwargs(
+         args, tokenizer_mode=vllm_config.model_config.tokenizer_mode
+     )
+diff --git a/vllm/meow_lmcgate.py b/vllm/meow_lmcgate.py
+index 51fa6298f..f2ba85c5d 100644
+--- a/vllm/meow_lmcgate.py
++++ b/vllm/meow_lmcgate.py
+@@ -36,6 +36,11 @@ def gate_end(num_tokens: int, chunk: int, reserve_last_token: bool) -> int:
+     return max(0, num_tokens - int(reserve_last_token)) // chunk * chunk
+ 
+ 
++def num_ids(tracker) -> int:
++    """len(tracker.get_token_ids()) without the list."""
++    return max(len(tracker.all_token_ids), len(tracker.mm_adjusted_prompt_ids or ()))
++
++
+ def maybe_gate(base):
+     if not _meow_turn.LMCGATE:
+         return base
+@@ -87,7 +92,7 @@ def maybe_gate(base):
+             tracker = self._get_or_create_request_tracker(request)
+             adapter = self.scheduler_adapter
+             chunk = adapter.lmcache_tokens_per_chunk
+-            end = gate_end(len(tracker.get_token_ids()), chunk, self._reserve_last_token_for_lookup)
++            end = gate_end(num_ids(tracker), chunk, self._reserve_last_token_for_lookup)
+             if (
+                 self._meow_hbs
+                 and tracker.state == LMCacheMPRequestState.PREFETCHING
+@@ -149,6 +154,12 @@ def maybe_gate(base):
+                 self._meow_gated.discard(request.request_id)
+             return super().update_state_after_alloc(request, blocks, num_external_tokens)
+ 
++        def _report_block_allocation_deltas(self, scheduler_output):
++            # All ids of every new request, for LMCache's statistics of how long vLLM keeps a
++            # block; nobody reads them here (E112, part "hostmemo").
++            if not _meow_turn.HOSTMEMO:
++                super()._report_block_allocation_deltas(scheduler_output)
++
+         def _meow_forget(self, request):
+             if hasattr(self, "_meow_gated"):
+                 self._meow_gated.discard(request.request_id)
+diff --git a/vllm/meow_turn.py b/vllm/meow_turn.py
+index 907c60d19..bbafb4ef8 100644
+--- a/vllm/meow_turn.py
++++ b/vllm/meow_turn.py
+@@ -44,6 +44,16 @@
+ #             below the local one there, which loads nothing, so scheduling is unchanged; the
+ #             lookup's 6-21 ms queue wait (measured) and its E033 skip-floor lock release go away.
+ #             Stores start at the local hit's chunk floor, as after a lookup that hit up to it.
++#   hostmemo  (E112) what a long conversation's next turn has in common with the last one is
++#             not computed again on the host. Same results, less time before the step:
++#             - the block hashes of the longest common beginning come from an earlier prompt
++#               (vllm/v1/core/meow_hash_memo.py);
++#             - tokmemo hands out a prompt's ids as a list and as one int32 array (PackedIds):
++#               the check of the ids and the message to the engine take the array;
++#             - the server's own chat template runs in a plain jinja2 environment instead of the
++#               sandbox, which is there for templates of strangers (render_trusted);
++#             - no list of all ids per step for LMCache's statistics of block lifetimes
++#               (vllm/meow_lmcgate.py).
+ #   steplog   one log line per engine step that carries prompt tokens (TP rank 0 only):
+ #             tokens, requests, CUDA graph mode, per request (computed, scheduled) tokens, host ms
+ #             from step start to forward start / forward return / sample end, the GPU ms of the same
+@@ -58,7 +68,9 @@ import time
+ from array import array
+ from collections import OrderedDict, deque
+ 
+-PART_NAMES = ("tokmemo", "steplog", "inblock", "lmcgate")
++import numpy as np
++
++PART_NAMES = ("tokmemo", "steplog", "inblock", "lmcgate", "hostmemo")
+ 
+ 
+ def _parse(raw: str) -> frozenset[str]:
+@@ -81,6 +93,7 @@ TOKMEMO = "tokmemo" in PARTS
+ STEPLOG = "steplog" in PARTS
+ INBLOCK = "inblock" in PARTS
+ LMCGATE = "lmcgate" in PARTS
++HOSTMEMO = "hostmemo" in PARTS
+ TOKMEMO_MIN = max(1, int(os.environ.get("VLLM_MEOW_TURN_TOKMEMO_MIN", "2048")))
+ TOKMEMO_BYTES = max(1, int(os.environ.get("VLLM_MEOW_TURN_TOKMEMO_MB", "256"))) << 20
+ 
+@@ -105,6 +118,8 @@ def describe() -> str:
+         bits.append("inblock (in-block turn checkpoint into the null column before it: one step)")
+     if LMCGATE:
+         bits.append("lmcgate (no LMCache lookup when the local hit covers every full chunk)")
++    if HOSTMEMO:
++        bits.append("hostmemo (block hashes, ids and template work of the last turn reused)")
+     return (
+         f"meow E083 turn on (VLLM_MEOW_TURN={os.environ.get('VLLM_MEOW_TURN')}): "
+         + "; ".join(bits)
+@@ -193,6 +208,81 @@ def inblock_running_guard(request, query_start: int, query_end: int, block_size:
+         )
+ 
+ 
++# ----------------------------------------------------------------------------- hostmemo
++class PackedIds(list):
++    """Token ids of a prompt, with the same ids as one int32 array (`packed`), which is
++    dropped when somebody changes the list."""
++
++    __slots__ = ("packed",)
++
++    @classmethod
++    def of(cls, arrays: list[array]) -> "PackedIds":
++        packed = np.concatenate([np.frombuffer(a, dtype=np.int32) for a in arrays])
++        ids = cls(packed.tolist())
++        ids.packed = packed
++        return ids
++
++
++def _dropping_packed(name: str):
++    method = getattr(list, name)
++
++    @functools.wraps(method)
++    def change(self, *args, **kwargs):
++        self.packed = None
++        return method(self, *args, **kwargs)
++
++    return change
++
++
++for _name in (
++    "__delitem__", "__iadd__", "__imul__", "__setitem__", "append", "clear",
++    "extend", "insert", "pop", "remove", "reverse", "sort",
++):
++    setattr(PackedIds, _name, _dropping_packed(_name))
++
++
++def packed_ids(ids) -> np.ndarray | None:
++    """The array of a PackedIds, None for every other sequence."""
++    return getattr(ids, "packed", None)
++
++
++_TRUSTED: dict[str, object] = {}
++
++
++def trust_template(text: str | None) -> None:
++    """`text` is the chat template this server was started with: compile it without the
++    sandbox. Everything else of transformers' environment (extensions, filters, globals)
++    stays; a template that runs in the sandbox writes the same text."""
++    if not HOSTMEMO or not text or text in _TRUSTED:
++        return
++    import jinja2
++    from transformers.utils import chat_template_utils
++
++    try:
++        sandboxed = chat_template_utils._compile_jinja_template(text).environment
++        env = jinja2.Environment(
++            trim_blocks=sandboxed.trim_blocks,
++            lstrip_blocks=sandboxed.lstrip_blocks,
++            extensions=[type(e) for e in sandboxed.extensions.values()],
++        )
++        env.filters, env.tests = sandboxed.filters, sandboxed.tests
++        env.globals, env.policies = sandboxed.globals, sandboxed.policies
++        _TRUSTED[text] = env.from_string(text)
++    except Exception as e:
++        logger.warning("hostmemo: the chat template stays in the sandbox: %s", e)
++        return
++    stock = chat_template_utils._compile_jinja_template
++    if not hasattr(stock, "_meow_trusted"):
++
++        @functools.wraps(stock)
++        def compile_template(chat_template):
++            return _TRUSTED.get(chat_template) or stock(chat_template)
++
++        compile_template._meow_trusted = True  # type: ignore[attr-defined]
++        chat_template_utils._compile_jinja_template = compile_template
++    logger.info("hostmemo: the server's chat template runs outside the sandbox")
++
++
+ # ----------------------------------------------------------------------------- tokmemo
+ class SegmentMemo:
+     """LRU of token ids per (tokenizer path, allow_special, segment text)."""
+@@ -207,19 +297,25 @@ class SegmentMemo:
+         self.misses = 0
+ 
+     def get(self, key: tuple) -> list[int] | None:
++        arr = self.get_array(key)
++        return None if arr is None else arr.tolist()
++
++    def get_array(self, key: tuple) -> array | None:
+         with self._lock:
+             entry = self._d.get(key)
+             if entry is None:
+                 return None
+             self._d.move_to_end(key)
+             self.hits += 1
+-        return entry[0].tolist()
++        return entry[0]
+ 
+     def put(self, key: tuple, ids: list[int]) -> None:
+         try:
+-            arr = array("i", ids)
++            self.put_array(key, array("i", ids))
+         except (OverflowError, TypeError):
+             return  # not plain int32 ids: never memoize
++
++    def put_array(self, key: tuple, arr: array) -> None:
+         size = sys.getsizeof(key[2]) + arr.buffer_info()[1] * arr.itemsize + 64
+         if size > self.max_bytes:
+             return
+@@ -287,7 +383,8 @@ class GlimmerSegments:
+         minimum = self._memo.min_chars
+         if len(text) < minimum:
+             return None
+-        result: list[int] = []
++        arrays: list[array] = []
++        num_tokens = 0
+         start = 0
+         while start < len(text):
+             end = len(text)
+@@ -297,16 +394,19 @@ class GlimmerSegments:
+                     break
+             piece = text[start:end]
+             key = (self._namespace, False, piece)
+-            ids = self._memo.get(key) if len(piece) >= minimum else None
++            ids = self._memo.get_array(key) if len(piece) >= minimum else None
+             if ids is None:
+-                ids = self._tokenizer.encode(piece, add_special_tokens=False)
++                ids = array("i", self._tokenizer.encode(piece, add_special_tokens=False))
+                 if len(piece) >= minimum:
+-                    self._memo.put(key, ids)
+-            if limit is not None and len(result) + len(ids) > limit:
++                    self._memo.put_array(key, ids)
++            num_tokens += len(ids)
++            if limit is not None and num_tokens > limit:
+                 return None
+-            result.extend(ids)
++            arrays.append(ids)
+             start = end
+-        return result
++        if HOSTMEMO:
++            return PackedIds.of(arrays)
++        return [i for ids in arrays for i in ids.tolist()]
+ 
+ 
+ def memo_tokenize_segment(orig, memo: SegmentMemo | None = None):
+diff --git a/vllm/renderers/base.py b/vllm/renderers/base.py
+index 9cafbb943..73b72877b 100644
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -33,6 +33,7 @@ from vllm.inputs import (
+     tokens_input,
+ )
+ from vllm.logger import init_logger
++from vllm.meow_turn import packed_ids
+ from vllm.multimodal import MULTIMODAL_REGISTRY as mm_registry
+ from vllm.multimodal.cache import (
+     BaseMultiModalProcessorCache,
+@@ -511,8 +512,11 @@ class BaseRenderer(ABC, Generic[_T]):
+         if not token_ids:
+             return
+ 
+-        max_input_id = max(token_ids)
+-        min_input_id = min(token_ids)
++        packed = packed_ids(token_ids)
++        if packed is not None:
++            max_input_id, min_input_id = int(packed.max()), int(packed.min())
++        else:
++            max_input_id, min_input_id = max(token_ids), min(token_ids)
+ 
+         # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while
+         # self.model_config.get_vocab_size() is the model’s vocab size.
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+index 9b36b352d..42292900b 100644
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -20,7 +20,7 @@ from typing import (
+     overload,
+ )
+ 
+-from vllm import envs
++from vllm import envs, meow_turn
+ from vllm.config import VllmConfig
+ from vllm.logger import init_logger
+ from vllm.multimodal.utils import get_mm_features_in_window
+@@ -1045,13 +1045,30 @@ def get_request_block_hasher(
+     covers the block and those tokens.
+     """
+ 
++    # E112 (VLLM_MEOW_TURN part "hostmemo"): hashes from an earlier prompt with the
++    # same beginning.
++    memo = None
++    if meow_turn.HOSTMEMO:
++        from vllm.v1.core.meow_hash_memo import BlockHashMemo
++
++        memo = BlockHashMemo(hash_block_size, num_hash_lookahead_tokens)
++
+     def request_block_hasher(request: Request) -> list[BlockHash]:
+-        start_token_idx = len(request.block_hashes) * hash_block_size
++        if memo is None or not memo.takes(request):
++            return hash_from(request, [])
++        block_hashes = hash_from(request, memo.get(request))
++        memo.put(request, block_hashes)
++        return block_hashes
++
++    def hash_from(request: Request, known: list[BlockHash]) -> list[BlockHash]:
++        """`known` and the hashes of the full blocks after request's own and these."""
++        num_known = len(request.block_hashes) + len(known)
++        start_token_idx = num_known * hash_block_size
+         num_tokens = request.num_tokens - num_hash_lookahead_tokens
+ 
+         if start_token_idx + hash_block_size > num_tokens:
+             # Early stop when there no new full blocks created.
+-            return []
++            return known
+ 
+         curr_mm_idx = 0
+         mm_features = request.mm_features
+@@ -1065,9 +1082,13 @@ def get_request_block_hasher(
+                 )
+ 
+         prev_block_hash_value = (
+-            request.block_hashes[-1] if request.block_hashes else None
++            known[-1]
++            if known
++            else request.block_hashes[-1]
++            if request.block_hashes
++            else None
+         )
+-        new_block_hashes: list[BlockHash] = []
++        new_block_hashes: list[BlockHash] = known
+         while True:
+             end_token_idx = start_token_idx + hash_block_size
+             if end_token_idx > num_tokens:
+diff --git a/vllm/v1/core/meow_hash_memo.py b/vllm/v1/core/meow_hash_memo.py
+new file mode 100644
+index 000000000..2300499a5
+--- /dev/null
++++ b/vllm/v1/core/meow_hash_memo.py
+@@ -0,0 +1,125 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""E112 (VLLM_MEOW_TURN part "hostmemo"): block hashes of the last prompts.
++
++Every turn of a conversation sends all of it again, and its hashes are computed from the
++first token on: 2,300 blocks of 64 are 10 to 15 ms, half of what the step of a small turn
++takes. Here the hashes of the longest beginning that a prompt shares with an earlier one
++are taken from that one. A block hash depends on the tokens up to the block's end, on the
++lookahead tokens after it, on the cache salt and on the multimodal items that reach into
++these blocks; all four are compared, so the result is what hashing would give.
++"""
++
++import threading
++from array import array
++from collections import deque
++from typing import TYPE_CHECKING, NamedTuple
++
++import numpy as np
++
++if TYPE_CHECKING:
++    from vllm.v1.core.kv_cache_utils import BlockHash
++    from vllm.v1.request import Request
++
++
++class _Prompt(NamedTuple):
++    ids: np.ndarray
++    salt: str | None
++    items: list[tuple[str, int, int]]  # multimodal: identifier, offset, length
++    hashes: "list[BlockHash]"
++
++
++def _num_equal(a: np.ndarray, b: np.ndarray) -> int:
++    n = min(len(a), len(b))
++    differs = a[:n] != b[:n]
++    i = int(differs.argmax()) if n else 0
++    return i if n and differs[i] else n
++
++
++class BlockHashMemo:
++    """The last prompts of at least `min_tokens`, `max_tokens` of them together."""
++
++    def __init__(
++        self,
++        block_size: int,
++        num_lookahead_tokens: int,
++        min_tokens: int = 2048,
++        max_prompts: int = 64,
++        max_tokens: int = 1 << 24,
++    ) -> None:
++        self.block_size = block_size
++        self.num_lookahead_tokens = num_lookahead_tokens
++        self.min_tokens = min_tokens
++        self.max_prompts = max_prompts
++        self.max_tokens = max_tokens
++        self._prompts: deque[_Prompt] = deque()  # the newest last
++        self._num_tokens = 0
++        self._lock = threading.Lock()
++
++    def takes(self, request: "Request") -> bool:
++        return (
++            not request.block_hashes
++            and request.num_tokens >= self.min_tokens
++            and request.lora_request is None
++            and request.prompt_embeds is None
++            and isinstance(request._all_token_ids, array)
++        )
++
++    @staticmethod
++    def _items(request: "Request") -> list[tuple[str, int, int]]:
++        return [
++            (f.identifier, f.mm_position.offset, f.mm_position.length)
++            for f in request.mm_features
++        ]
++
++    def get(self, request: "Request") -> "list[BlockHash]":
++        """The hashes of the blocks that `request` shares with an earlier prompt."""
++        ids = np.frombuffer(request._all_token_ids, dtype=np.int32)
++        items = self._items(request)
++        block = self.block_size
++        best, hashes = 0, []
++        with self._lock:
++            prompts = list(self._prompts)
++        for prompt in reversed(prompts):
++            if prompt.salt != request.cache_salt:
++                continue
++            # Only a prompt that is equal here too can share a block more.
++            probe = slice(best, best + block)
++            if len(prompt.ids) < best + block or not np.array_equal(
++                prompt.ids[probe], ids[probe]
++            ):
++                continue
++            equal = _num_equal(prompt.ids, ids)
++            for i in range(max(len(prompt.items), len(items))):
++                a = prompt.items[i] if i < len(prompt.items) else None
++                b = items[i] if i < len(items) else None
++                if a != b:
++                    equal = min([equal] + [x[1] for x in (a, b) if x is not None])
++                    break
++            if equal > best:
++                best, hashes = equal, prompt.hashes
++        num_blocks = max(0, best - self.num_lookahead_tokens) // block
++        return hashes[:num_blocks]
++
++    def put(self, request: "Request", hashes: "list[BlockHash]") -> None:
++        ids = np.frombuffer(request._all_token_ids, dtype=np.int32).copy()
++        new = _Prompt(ids, request.cache_salt, self._items(request), list(hashes))
++        with self._lock:
++            # The conversation's last turn, when it is all in this one, is not needed.
++            for prompt in reversed(self._prompts):
++                n = len(prompt.ids)
++                if (
++                    prompt.salt == new.salt
++                    and n <= len(ids)
++                    and prompt.items == new.items[: len(prompt.items)]
++                    and np.array_equal(prompt.ids, ids[:n])
++                ):
++                    self._prompts = deque(p for p in self._prompts if p is not prompt)
++                    self._num_tokens -= n
++                    break
++            self._prompts.append(new)
++            self._num_tokens += len(ids)
++            while len(self._prompts) > self.max_prompts or (
++                self._num_tokens > self.max_tokens and len(self._prompts) > 1
++            ):
++                self._num_tokens -= len(self._prompts.popleft().ids)
+diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
+index 27cec9dd7..9177336c4 100644
+--- a/vllm/v1/engine/core_client.py
++++ b/vllm/v1/engine/core_client.py
+@@ -31,6 +31,7 @@ from vllm.distributed.elastic_ep.external_elastic_ep import (
+ from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
+ from vllm.logger import init_logger
+ from vllm.lora.request import LoRARequest
++from vllm.meow_turn import packed_ids
+ from vllm.renderers import BaseRenderer
+ from vllm.tasks import SupportedTask
+ from vllm.tracing import instrument
+@@ -90,7 +91,9 @@ def _with_packed_prompt(request: EngineCoreRequest) -> EngineCoreRequest:
+     per token. The frontend keeps the original."""
+     if not isinstance(request.prompt_token_ids, list):
+         return request
+-    packed = np.frombuffer(array("i", request.prompt_token_ids), dtype=np.int32)
++    packed = packed_ids(request.prompt_token_ids)
++    if packed is None:
++        packed = np.frombuffer(array("i", request.prompt_token_ids), dtype=np.int32)
+     return msgspec.structs.replace(request, prompt_token_ids=packed)
+ 
+ 
