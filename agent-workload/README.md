@@ -12,13 +12,13 @@ Cross-model engineering notes distilled from three generations on **2× RTX 3090
 
 vLLM's own `get_batch_defaults` (`vllm/engine/arg_utils.py`, PR #71659 head) sets `max_num_seqs=1024` on GPUs with ≥70 GiB (A100 excepted) and `256` on other cards under `"TODO: Tune the default values for other hardware"`. Everything below was **measured at 1–8 concurrent requests** on 2× RTX 3090 (neither `llama.cpp`, `SGLang`, nor >8 requests was measured here); we expect smaller versions of the same gaps at 9–128 streams until the GPUs are saturated, and our comparison to high-batch serving is reasoning from those defaults rather than high-batch benchmarks:
 
-| Bottleneck | High-batch reasoning<br>*(vLLM defaults: 256–1,024)* | Measured at 1–8 reqs<br>*(2× RTX 3090, PCIe)* | What solved it across our stacks |
+|  | In a big batch | At 1 to 8 requests | What helped |
 |---|---|---|---|
-| **1. Tiny-M kernels &amp; launches** | Large GEMMs should saturate SMs | M = 1–32 exposes launch &amp; sync overhead | Custom small-M GEMM / Marlin plans, fused block ends, no-wait attention plans, CUDA graph buckets |
-| **2. Interconnect** | NVLink / large compute hides exchange | 104–139 PCIe all-reduces/step, exposed *(104 Glimmer, 139 27B)* | GeForce PCIe P2P (~26 GB/s/dir), IPC all-reduce/all-gather, copy-engine DBO, 8-bit partial-sum packing |
-| **3. Speculative decoding** | Less helpful once steps are compute-bound | 1.6 to 8.7 tokens a step, by text | Adaptive draft counts sized to 16/32-row plateaus &amp; live text acceptance; full draft vocab when OOV hurts |
-| **4. Multi-turn startup** | Amortized across deeper queues | 53–217 ms host work before step 1 &amp; grid re-read | Exact last-equal-token prefix hits, host hash/token/template memo, dense prefill CUDA graphs |
-| **5. Mixed-load stalls &amp; KV eviction** | Deep batches absorb variance | Short turns waited 11.5–16.0 s beside 48K cold read; LRU flushed idle chats | 2,048-tok mixed + lone chunking, decode interleaving, 50 ms late step pick, earlier-turn SWA eviction |
+| **1. Kernels** | large matrices fill the card | launches and waits dominate | own kernels for small batches, fused block ends |
+| **2. PCIe** | compute hides the exchange | 104 to 139 exchanges a step | direct transfer between the cards, 8-bit exchange |
+| **3. Drafting** | helps less | 1.6 to 8.7 tokens a step | a draft count that follows the text |
+| **4. Small turns** | spread over a deep queue | 53 to 217&nbsp;ms of host work | exact prefix hits, remembered hashes and tokens |
+| **5. Long reads** | absorbed by the batch | short turns waited 11.5 to 16.0&nbsp;s | prompts read in steps of 2,048 tokens |
 
 ---
 

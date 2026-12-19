@@ -28,20 +28,37 @@ We test no other model, GPU, quantization, or parallel size, and we do not suppo
 
 ## Index
 
-| Engine | Folder | Patches | Status |
-|---|---|---|---|
-| **vLLM PR #71659**<br>*(head 23ead69 + PR #75696)* | [vllm/pr71659&#8209;23ead69](vllm/pr71659-23ead69/README.md) | **78 patches:**<br>• 49 of Qwen4-35B-A3B set *(by relative path)*<br>• 29 for Muse Glimmer 1.5 *(E112-01 .. E112-29)*<br>• Marlin launch generator + plans.json<br>• OpenUncensored converter &amp; chat template | **Live (v4)**<br>*(since 2026&#8209;12&#8209;19)* |
-| **LMCache 0.5.6** | [lmcache/v0.5.6](lmcache/v0.5.6/README.md) | **11 patches:**<br>• 9 by relative path *(35B set)*<br>• 2 for Muse Glimmer 1.5 *(window groups &amp; page view)* | **Live**<br>*(since 2026&#8209;12&#8209;19)* |
+| Engine | Patches | From the 35B's set | For Glimmer | Folder |
+|---|---:|---:|---:|---|
+| vLLM PR #71659 | 78 | 49 | 29 | [vllm/pr71659&#8209;23ead69](vllm/pr71659-23ead69/README.md) |
+| LMCache 0.5.6 | 11 | 9 | 2 | [lmcache/v0.5.6](lmcache/v0.5.6/README.md) |
+
+The vLLM folder also holds the generator and plans for the Marlin kernels, the converter for the uncensored direction, and the chat template.
 
 ### Summary of measured results (2026-12-19)
 
-| Metric | Before / ref | Glimmer 1.5 30B *(v4)* | Details |
-|---|---|---|---|
-| **Decode step (3.2K)**<br>*(1 / 4 / 8 reqs)* | 20.5 / 25.4 / 29.2&nbsp;ms<br>*(first TP2 setup)* | **15.4 / 18.4 / 18.5&nbsp;ms**<br>*(live kernel set)* | • Full draft vocab in v4 (+7.2% acc vs 64K head)<br>• Agent replay: 15.7 / 19.1 / 19.5&nbsp;ms at 1&nbsp;/&nbsp;4&nbsp;/&nbsp;8 |
-| **Small-turn TTFT**<br>*(16K / 64K / 160K, 1 req)* | v1.1 entrance:<br>239&nbsp;/&nbsp;345&nbsp;/&nbsp;—&nbsp;ms | **+45 tok:** 40&nbsp;/&nbsp;51&nbsp;/&nbsp;76&nbsp;ms<br>**+134 tok:** 87&nbsp;/&nbsp;103&nbsp;/&nbsp;140&nbsp;ms | • Direct 1–8 req (+40 tok): −55% to −73%<br>• Exact prefix hits + host memo + token counter |
-| **Short turns beside<br>48K cold read**<br>*(two tests, medians)* | v1.1: 11.5–16.0&nbsp;s *(4 turns)*<br>v3: 1.23&nbsp;s | v2: **0.52&nbsp;s**<br>v4: **0.38–0.40&nbsp;s** | • 2,048 mixed + lone chunks, 3 decode rounds,<br>  50&nbsp;ms late pick; 48K prompt 15.3 → 16.0&nbsp;s |
-| **GPU KV pool**<br>*(262K max context)* | 562,153&nbsp;tokens<br>*(35B: 2.1&nbsp;×&nbsp;262K)* | **1,935,149&nbsp;tokens**<br>*(7.4&nbsp;×&nbsp;262K)* | • FP8 global KV + trimmed decode graphs<br>• 24,630/24,630 across 4 stress runs *(22,950 at 100%)* |
-| **Honest trade-off vs 35B** | 35B cold 131K: **13&nbsp;s**<br>35B replay: **388–408&nbsp;tok/s** | 38.7&nbsp;s at 105K,<br>59.0&nbsp;s at 149K<br>Replay: 220&nbsp;tok/s | • All 30B vs ~3B active; different req sets<br>• 20 tasks *(pre&#8209;v1, 1 run)*: 17/20 tied *(386K vs 571K ex shared fail)* |
+| One step on a 3.2K chat | 1 request | 4 requests | 8 requests |
+|---|---:|---:|---:|
+| First two-card setup | 20.5&nbsp;ms | 25.4&nbsp;ms | 29.2&nbsp;ms |
+| Now | **15.4&nbsp;ms** | **18.4&nbsp;ms** | **18.5&nbsp;ms** |
+
+| First token of a small turn | 16K chat | 64K chat | 160K chat |
+|---|---:|---:|---:|
+| 45 new tokens, v1.1 | 239&nbsp;ms | 345&nbsp;ms | — |
+| 45 new tokens, now | **40&nbsp;ms** | **51&nbsp;ms** | **76&nbsp;ms** |
+| 134 new tokens, v1.1 | 199&nbsp;ms | 402&nbsp;ms | — |
+| 134 new tokens, now | **87&nbsp;ms** | **103&nbsp;ms** | **140&nbsp;ms** |
+
+| Small turn beside a 48K read | Before | Now |
+|---|---:|---:|
+| Two other chats decoding | 13.7&nbsp;s | **0.52&nbsp;s** |
+| A small turn every 0.4 s | 1.23&nbsp;s | **0.40&nbsp;s** |
+
+Before is v1.1 in the first row and v3 in the second.
+
+- The KV pool holds **1,935,149 tokens**, 7.4 chats of 262K. The 35B's held 562,153.
+- Slower than the 35B: a cold prompt of 105K takes 38.7 s and one of 149K 59.0 s, where the 35B read 131K in 13 s. Recorded agent answers run at 220 tok/s against 388–408, on different requests.
+- 20 private bug-fix tasks: both solved 17.
 
 Full tables and raw-file basis: [`results/README.md`](results/README.md).
 
@@ -51,14 +68,16 @@ Full tables and raw-file basis: [`results/README.md`](results/README.md).
 
 ### Hardware &amp; software stack
 
-| Component | Configuration |
+| Part | What we run |
 |---|---|
-| **GPUs** | 2× RTX 3090 (sm_86), TP2 over PCIe, 300 W unlocked, no NVLink bridge |
-| **GPU interconnect** | PCIe Gen4 switch (Broadcom PEX88096), nvidia-smi topo PXB; ~26 GB/s/dir.<br>Driver 610.43.02, NVIDIA open kernel modules + GeForce P2P patch ([hardware/pcie-p2p.md](../hardware/pcie-p2p.md)) |
-| **CPU / RAM** | Ryzen 9 5900X, 125 GB |
-| **Engine stack** | vLLM PR #71659 base (23ead69): 78 patches (49 of Qwen4-35B-A3B by relative path, then 29 for Muse Glimmer 1.5);<br>PyTorch 2.14.0+cu132, FlashInfer 0.7.6, Triton 3.8.0, Python 3.12.3 |
-| **KV connector** | LMCacheMPConnector (kv_both, kv_load_failure_policy: recompute) |
-| **LMCache L2** | nixl_store_dynamic (POSIX, direct I/O), chunk 1,024, L1 24 GiB,<br>checkpoint every 16th chunk + prompt end (LMCACHE_MEOW_CKPT_K=16) |
+| Cards | two RTX 3090 at 300 W, no NVLink bridge |
+| Between them | PCIe Gen4 switch, about 26 GB/s per direction, direct transfer ([how](../hardware/pcie-p2p.md)) |
+| Driver | 610.43.02, NVIDIA open kernel modules with the GeForce P2P patch |
+| CPU and RAM | Ryzen 9 5900X, 125 GB |
+| Engine | vLLM PR #71659, PyTorch 2.14.0+cu132, FlashInfer 0.7.6, Triton 3.8.0, Python 3.12.3 |
+| KV cache | LMCache: 24 GiB in RAM, the rest on NVMe, chunks of 1,024 tokens |
+
+The cards are `sm_86`, the switch is a Broadcom PEX88096. LMCache runs as `LMCacheMPConnector` with `kv_both` and recomputes what fails to load; its disk store is `nixl_store_dynamic` over POSIX with direct I/O, with a checkpoint at every 16th chunk and at the end of the prompt.
 
 ### Production flags
 
