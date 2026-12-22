@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E118: the memory tier evicts by class of caller
+
+LMCACHE_MEOW_TIER_L1_GB=<GB> (server, needs LMCACHE_MEOW_TIER=1; unset or 0 = the configured
+policy): the newest GB of what tagged requests (E116) used in the last LMCACHE_MEOW_TIER_L1_MIN
+minutes (30) stay in memory; the rest goes by last use, the deepest chunk of a use first. The pass
+at the watermark leaves the reserve alone, a failed allocation (E034) may take it.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E118.
+---
+ .../distributed/eviction_policy/meow_tier.py  | 88 +++++++++++++++++--
+ lmcache/v1/distributed/internal_api.py        | 12 +++
+ lmcache/v1/distributed/l1_manager.py          | 37 +++++++-
+ .../eviction_controller.py                    | 57 +++++++++++-
+ lmcache/v1/distributed/storage_manager.py     |  4 +-
+ 5 files changed, 187 insertions(+), 11 deletions(-)
+
+diff --git a/lmcache/v1/distributed/eviction_policy/meow_tier.py b/lmcache/v1/distributed/eviction_policy/meow_tier.py
+index ea1bee7..634210b 100644
+--- a/lmcache/v1/distributed/eviction_policy/meow_tier.py
++++ b/lmcache/v1/distributed/eviction_policy/meow_tier.py
+@@ -26,6 +26,13 @@ What upstream's L2 LRU does, and what this changes:
+ The unit is the chunk (the hash of a prefix of tokens), not the object: the
+ attention and state objects of both cards leave together, since a hit needs them
+ all.
++
++E118: the memory layer (L1) can use the same order. ``LMCACHE_MEOW_TIER_L1_GB=8``
++keeps the newest 8 GB of what tagged requests used in the last
++``LMCACHE_MEOW_TIER_L1_MIN`` (30) minutes. All traffic passes through L1, so beside
++batch work an agent's conversation is gone from it between two turns and comes from
++the disk again. The pass at the watermark leaves the reserve alone; an allocation
++that fails (E034) may take it. Unset or 0, L1 keeps the configured policy.
+ """
+ 
+ # Standard
+@@ -40,7 +47,11 @@ import time
+ # First Party
+ from lmcache.logging import init_logger
+ from lmcache.v1.distributed.api import ObjectKey
+-from lmcache.v1.distributed.eviction import EvictionPolicy, L2EvictionPolicy
++from lmcache.v1.distributed.eviction import (
++    EvictionPolicy,
++    L1EvictionPolicy,
++    L2EvictionPolicy,
++)
+ from lmcache.v1.distributed.internal_api import (
+     EvictionAction,
+     EvictionDestination,
+@@ -65,6 +76,8 @@ def _env_number(name: str, default: float) -> float:
+ ENABLED = os.environ.get("LMCACHE_MEOW_TIER") == "1"
+ RESERVE_BYTES = int(_env_number("LMCACHE_MEOW_TIER_RESERVE_GB", 150) * 1e9)
+ SAVE_EVERY_S = _env_number("LMCACHE_MEOW_TIER_SAVE_S", 60)
++L1_RESERVE_BYTES = int(_env_number("LMCACHE_MEOW_TIER_L1_GB", 0) * 1e9)
++L1_KEEP_S = 60 * _env_number("LMCACHE_MEOW_TIER_L1_MIN", 30)
+ TIER_KEY = "lmcache.meow_tier"
+ ORDER_FILE = "meow-order.jsonl"
+ 
+@@ -90,7 +103,7 @@ def _chunk_id(key: ObjectKey) -> ChunkId:
+ 
+ 
+ class _Chunk:
+-    """What L2 holds of one chunk."""
++    """What the layer holds of one chunk."""
+ 
+     __slots__ = ("tier", "used", "depth", "objs", "size")
+ 
+@@ -110,7 +123,11 @@ class MeowTierEvictionPolicy(EvictionPolicy):
+         order_file: Where order, class and depth survive a restart; None keeps
+             them in memory only.
+         save_every_s: Shortest time between two saves.
+-        clock: Wall clock in seconds; tests pass their own.
++        clock: Seconds; the wall clock when the order is saved, since it must hold
++            after a restart. Tests pass their own.
++        keep_s: The reserve holds only what was used within this time; None: no
++            limit.
++        layer: Name of the layer for the log.
+     """
+ 
+     def __init__(
+@@ -119,8 +136,12 @@ class MeowTierEvictionPolicy(EvictionPolicy):
+         order_file: str | None = None,
+         save_every_s: float = SAVE_EVERY_S,
+         clock: Callable[[], float] = time.time,
++        keep_s: float | None = None,
++        layer: str = "L2",
+     ) -> None:
+         self._reserve = reserve_bytes
++        self._keep_s = keep_s
++        self._layer = layer
+         self._order_file = order_file
+         self._save_every_s = save_every_s
+         self._clock = clock
+@@ -269,12 +290,13 @@ class MeowTierEvictionPolicy(EvictionPolicy):
+         expected_ratio: float,
+         key_eligible_filter: Callable[[ObjectKey], bool] | None = None,
+         cache_salt: str | None = None,
++        spare_reserve: bool = False,
+     ) -> list[EvictionAction]:
+         """The chunks to delete now, ``expected_ratio`` of the stored bytes.
+ 
+         Outside the reserve the oldest use goes first, whoever made it, and
+         inside one use the deepest chunk. The reserve follows, in the same order,
+-        only when that is not enough.
++        only when that is not enough, and not at all with ``spare_reserve``.
+         """
+         with self._lock:
+             self._apply_notes()
+@@ -287,13 +309,18 @@ class MeowTierEvictionPolicy(EvictionPolicy):
+         rows.sort(key=lambda r: r[:2])
+         kept: set[int] = set()
+         reserve = self._reserve
++        since = 0.0 if self._keep_s is None else self._clock() - self._keep_s
+         for i in range(len(rows) - 1, -1, -1):  # the owner's, newest first
++            if rows[i][0] < since:
++                break
+             if rows[i][2] == OWNER:
+                 reserve -= rows[i][3]
+                 if reserve < 0:
+                     break
+                 kept.add(i)
+-        order = [i for i in range(len(rows)) if i not in kept] + sorted(kept)
++        order = [i for i in range(len(rows)) if i not in kept]
++        if not spare_reserve:
++            order += sorted(kept)
+         keys: list[ObjectKey] = []
+         gone = [0, 0]
+         broke = 0
+@@ -312,15 +339,16 @@ class MeowTierEvictionPolicy(EvictionPolicy):
+         if not keys:
+             return []
+         self._last_eviction = {
+-            "at": self._clock(),
++            "at": time.time(),
+             "objects": len(keys),
+             "owner_bytes": gone[OWNER],
+             "others_bytes": gone[OTHERS],
+             "from_reserve_bytes": broke,
+         }
+         logger.info(
+-            "E116 L2 eviction: %d objects go, owner %.1f of %.1f GB (%.1f from the "
++            "E116 %s eviction: %d objects go, owner %.1f of %.1f GB (%.1f from the "
+             "reserve of %.0f), others %.1f of %.1f GB",
++            self._layer,
+             len(keys),
+             gone[OWNER] / 1e9,
+             held[OWNER] / 1e9,
+@@ -453,3 +481,49 @@ class MeowTierListener(L2EvictionPolicy):
+     def meow_seed(self, found: list[tuple[ObjectKey, int, float]]) -> None:
+         """The files the adapter found at its start, with their mtime."""
+         self._tier_policy.seed(found)
++
++
++class MeowTierL1Listener(L1EvictionPolicy):
++    """E118: gives the order the sizes, which the listener's calls do not carry.
++
++    The L1 manager calls this under its lock: a fault here must not reach it.
++
++    Args:
++        policy: The order.
++        size_of: Bytes of an object that L1 holds, called under the manager's lock.
++    """
++
++    def __init__(
++        self, policy: MeowTierEvictionPolicy, size_of: Callable[[ObjectKey], int]
++    ) -> None:
++        super().__init__(policy)
++        self._tier_policy = policy
++        self._size_of = size_of
++
++    def _measure(self, keys: list[ObjectKey]) -> None:
++        """Take over what the keys hold now. A key may have several copies (staged by
++        two loads at the same time), and one that was deleted may still be staged."""
++        try:
++            sizes = {k: self._size_of(k) for k in keys}
++            held = [k for k in sizes if sizes[k]]
++            if held:
++                self._tier_policy.on_keys_stored(held, [sizes[k] for k in held])
++            if len(held) < len(sizes):
++                self._tier_policy.on_keys_removed([k for k in sizes if not sizes[k]])
++        except Exception:
++            logger.exception("E118: %d objects are wrong in the order", len(keys))
++
++    def on_l1_keys_reserved_write(self, keys: list[ObjectKey]) -> None:
++        self._measure(keys)
++
++    def on_l1_keys_write_finished(self, keys: list[ObjectKey]) -> None:
++        self._measure(keys)
++
++    def on_l1_keys_finish_write_and_reserve_read(self, keys: list[ObjectKey]) -> None:
++        self._measure(keys)
++
++    def on_l1_keys_shrunk(self, keys: list[ObjectKey]) -> None:
++        self._measure(keys)
++
++    def on_l1_keys_deleted_by_manager(self, keys: list[ObjectKey]) -> None:
++        self._measure(keys)
+diff --git a/lmcache/v1/distributed/internal_api.py b/lmcache/v1/distributed/internal_api.py
+index 0d461c5..a4d5186 100644
+--- a/lmcache/v1/distributed/internal_api.py
++++ b/lmcache/v1/distributed/internal_api.py
+@@ -144,6 +144,18 @@ class L1ManagerListener(EventListener):
+         """
+         pass
+ 
++    def on_l1_keys_shrunk(self, keys: list[ObjectKey]) -> None:
++        """
++        E118: notify the listener that keys which are still on L1, or were reported
++        as deleted before, gave up a copy: several writers may stage one key at the
++        same time, and only the first to finish is kept.
++
++        Not abstract: only a listener that counts bytes needs it.
++
++        Args:
++            keys (list[ObjectKey]): The keys that hold less memory than before
++        """
++
+ 
+ class L2AdapterListener(EventListener):
+     """Listener for L2 adapter events, analogous to L1ManagerListener."""
+diff --git a/lmcache/v1/distributed/l1_manager.py b/lmcache/v1/distributed/l1_manager.py
+index f2dbcea..ba4f3ac 100644
+--- a/lmcache/v1/distributed/l1_manager.py
++++ b/lmcache/v1/distributed/l1_manager.py
+@@ -619,6 +619,7 @@ class L1Manager(L1ManagerInterface):
+         notification_keys: list[ObjectKey] = []
+         notification_keys_meta: list[L1ObjectMeta] = []
+         discarded: list[MemoryObj] = []
++        discarded_keys: list[ObjectKey] = []
+ 
+         for key in keys:
+             err, entry = self._take_staging(key, tag, "finish write")
+@@ -633,6 +634,7 @@ class L1Manager(L1ManagerInterface):
+                     tag,
+                 )
+                 discarded.append(entry.memory_obj)
++                discarded_keys.append(key)
+                 continue
+             self._objects[key] = entry
+             if not entry.is_temporary:
+@@ -640,6 +642,7 @@ class L1Manager(L1ManagerInterface):
+                 notification_keys_meta.append(self._object_meta(entry.memory_obj))
+ 
+         self._memory_manager.free(discarded)
++        self._report_shrunk(discarded_keys)
+ 
+         if notification_keys:
+             for listener in self._registered_listeners:
+@@ -725,6 +728,7 @@ class L1Manager(L1ManagerInterface):
+             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
+ 
+         self._memory_manager.free(discarded)
++        self._report_shrunk(resident_keys)
+         if resident_keys:
+             self._report_read_reserved(resident_keys)
+ 
+@@ -771,6 +775,7 @@ class L1Manager(L1ManagerInterface):
+         ret: dict[ObjectKey, L1Error] = {}
+         successful_keys: list[ObjectKey] = []
+         gone_keys: list[ObjectKey] = []
++        shrunk_keys: list[ObjectKey] = []
+ 
+         for key in keys:
+             entry = self._objects.get(key, None)
+@@ -778,7 +783,8 @@ class L1Manager(L1ManagerInterface):
+                 ret[key] = L1Error.KEY_NOT_EXIST
+                 continue
+ 
+-            self._reclaim_staging(key, force)
++            if self._reclaim_staging(key, force):
++                shrunk_keys.append(key)
+             if key in self._staging:
+                 # A live reservation still pins the key.
+                 ret[key] = L1Error.KEY_IS_LOCKED
+@@ -803,6 +809,7 @@ class L1Manager(L1ManagerInterface):
+ 
+         self._free_and_report_deleted(successful_keys, need_to_free)
+         self._report_staging_gone(gone_keys)
++        self._report_shrunk(shrunk_keys)
+         return ret
+ 
+     @l1_mgr_synchronized
+@@ -833,6 +840,7 @@ class L1Manager(L1ManagerInterface):
+         ret: dict[ObjectKey, L1Error] = {}
+         discarded: list[MemoryObj] = []
+         gone_keys: list[ObjectKey] = []
++        shrunk_keys: list[ObjectKey] = []
+ 
+         for key in keys:
+             err, entry = self._take_staging(key, tag, "finish_write_and_delete")
+@@ -847,9 +855,12 @@ class L1Manager(L1ManagerInterface):
+             discarded.append(entry.memory_obj)
+             if key not in self._objects and key not in self._staging:
+                 gone_keys.append(key)
++            else:
++                shrunk_keys.append(key)
+ 
+         self._memory_manager.free(discarded)
+         self._report_staging_gone(gone_keys)
++        self._report_shrunk(shrunk_keys)
+         return ret
+ 
+     def touch_keys(self, keys: list[ObjectKey]):
+@@ -908,9 +919,11 @@ class L1Manager(L1ManagerInterface):
+             )
+             cleared = set(all_keys)
+             staging_keys = [k for k in self._staging if k not in cleared]
++            shrunk_keys = [k for k in self._staging if k in cleared]
+             for key in list(self._staging.keys()):
+                 self._reclaim_staging(key, force=True)
+             self._report_staging_gone(staging_keys)
++            self._report_shrunk(shrunk_keys)
+             logger.info(
+                 "L1Manager: cleared %d objects and %d staging objects, 0 remaining.",
+                 len(all_keys),
+@@ -937,12 +950,16 @@ class L1Manager(L1ManagerInterface):
+ 
+         reclaimed_count = 0
+         gone_keys: list[ObjectKey] = []
++        shrunk_keys = []
+         for key in list(self._staging.keys()):
+             reclaimed = self._reclaim_staging(key, force=False)
+             reclaimed_count += reclaimed
+             if reclaimed and key not in self._staging and key not in self._objects:
+                 gone_keys.append(key)
++            elif reclaimed:
++                shrunk_keys.append(key)
+         self._report_staging_gone(gone_keys)
++        self._report_shrunk(shrunk_keys)
+         staging_count = sum(len(per_tag) for per_tag in self._staging.values())
+ 
+         logger.info(
+@@ -1203,6 +1220,17 @@ class L1Manager(L1ManagerInterface):
+             "read_ttl_seconds": self._read_ttl_seconds,
+         }
+ 
++    def meow_size_of(self, key: ObjectKey) -> int:
++        """E118: bytes that the key holds, resident and staged.
++
++        Takes no lock: a listener calls it from inside the manager's own calls.
++        """
++        entry = self._objects.get(key, None)
++        held = 0 if entry is None else entry.memory_obj.get_size()
++        for staged in self._staging.get(key, {}).values():
++            held += staged.memory_obj.get_size()
++        return held
++
+     # Debugging APIs
+     @l1_mgr_synchronized
+     def get_object_state(self, key: ObjectKey) -> L1ObjectState | None:
+@@ -1357,6 +1385,13 @@ class L1Manager(L1ManagerInterface):
+         for listener in self._registered_listeners:
+             listener.on_l1_keys_deleted_by_manager(keys)
+ 
++    def _report_shrunk(self, keys: list[ObjectKey]) -> None:
++        """E118: tell listeners that ``keys`` gave up a copy that was not needed."""
++        if not keys:
++            return
++        for listener in self._registered_listeners:
++            listener.on_l1_keys_shrunk(keys)
++
+     def _free_and_report_deleted(
+         self,
+         keys: list[ObjectKey],
+diff --git a/lmcache/v1/distributed/storage_controllers/eviction_controller.py b/lmcache/v1/distributed/storage_controllers/eviction_controller.py
+index 4a2ca96..48040b8 100644
+--- a/lmcache/v1/distributed/storage_controllers/eviction_controller.py
++++ b/lmcache/v1/distributed/storage_controllers/eviction_controller.py
+@@ -107,9 +107,34 @@ class L1EvictionController(EvictionController):
+     ):
+         super().__init__()
+         self._eviction_config = eviction_config
+-        self._eviction_policy = CreateEvictionPolicy(eviction_config)
+         self._l1_manager = l1_manager
+-        self._listener = L1EvictionPolicy(self._eviction_policy)
++        # E118: L1 in the order by class of caller, with a reserve that only holds
++        # what was used lately.
++        self._meow_tier: meow_tier.MeowTierEvictionPolicy | None = None
++        if (
++            meow_tier.ENABLED
++            and meow_tier.L1_RESERVE_BYTES > 0
++            and eviction_config.eviction_policy == "LRU"
++        ):
++            self._meow_tier = meow_tier.MeowTierEvictionPolicy(
++                meow_tier.L1_RESERVE_BYTES,
++                clock=time.monotonic,  # nothing of L1 outlives the process
++                keep_s=meow_tier.L1_KEEP_S,
++                layer="L1",
++            )
++            self._eviction_policy = self._meow_tier
++            self._listener = meow_tier.MeowTierL1Listener(
++                self._meow_tier, self._l1_manager.meow_size_of
++            )
++            logger.info(
++                "E118 LMCACHE_MEOW_TIER_L1_GB=%.0f: L1 evicts by class, the reserve "
++                "holds what tagged requests used in the last %.0f minutes",
++                meow_tier.L1_RESERVE_BYTES / 1e9,
++                meow_tier.L1_KEEP_S / 60,
++            )
++        else:
++            self._eviction_policy = CreateEvictionPolicy(eviction_config)
++            self._listener = L1EvictionPolicy(self._eviction_policy)
+         self._l1_manager.register_listener(self._listener)
+         self._event_bus = get_event_bus()
+         self._last_extra_log = time.monotonic()
+@@ -124,8 +149,16 @@ class L1EvictionController(EvictionController):
+             "trigger_watermark": self._eviction_config.trigger_watermark,
+             "eviction_ratio": self._eviction_config.eviction_ratio,
+             "meow_sync_evict": dict(self._meow_stats) if MEOW_SYNC_EVICT else None,
++            "meow_tier": self._meow_tier.status() if self._meow_tier else None,
+         }
+ 
++    def meow_note_use(
++        self, model_name: str, cache_salt: str, chunk_hashes: list[bytes], tier: int
++    ) -> None:
++        """E118: a request used this chain of chunks (from the prompt's start)."""
++        if self._meow_tier is not None:
++            self._meow_tier.note_use(model_name, cache_salt, chunk_hashes, tier)
++
+     def meow_evict_bytes(self, need_bytes: int) -> int:
+         """E034: evict about ``need_bytes`` of unlocked L1 objects now, in
+         policy order, for a caller whose L1 allocation just failed. The
+@@ -227,6 +260,13 @@ class L1EvictionController(EvictionController):
+             if self._eviction_config.extra_logging_enabled:
+                 self._maybe_log_memory_usage(used_bytes, total_bytes)
+             usage = 0 if total_bytes == 0 else used_bytes / total_bytes
++            if self._meow_tier is not None:
++                # Turns served from the card store nothing: without this their uses
++                # wait for the next store, which marks them under the manager's lock.
++                try:
++                    self._meow_tier.tick()
++                except Exception:
++                    logger.exception("E118: uses not marked")
+             if usage < watermark:
+                 logger.debug(
+                     "L1 memory usage %.2f below watermark %.2f; skipping eviction.",
+@@ -241,6 +281,19 @@ class L1EvictionController(EvictionController):
+                 usage,
+                 watermark,
+             )
++            if self._meow_tier is not None:
++                # A fault here must not end the thread, or L1 fills up for good.
++                try:
++                    for action in self._meow_tier.get_eviction_actions(
++                        eviction_ratio,
++                        key_eligible_filter=self._l1_manager.is_key_evictable,
++                        spare_reserve=True,
++                    ):
++                        self.execute_eviction_action(action)
++                except Exception:
++                    logger.exception("E118: eviction pass failed")
++                self._publish_triggered(usage, watermark)
++                continue
+             actions = self._eviction_policy.get_eviction_actions(
+                 eviction_ratio,
+                 key_eligible_filter=self._l1_manager.is_key_evictable,
+diff --git a/lmcache/v1/distributed/storage_manager.py b/lmcache/v1/distributed/storage_manager.py
+index 66f84cc..2e7350f 100644
+--- a/lmcache/v1/distributed/storage_manager.py
++++ b/lmcache/v1/distributed/storage_manager.py
+@@ -687,7 +687,7 @@ class StorageManager:
+     def meow_note_use(
+         self, model_name: str, cache_salt: str, chunk_hashes: list[bytes], tier: int
+     ) -> None:
+-        """E116: tell the L2 eviction order that a request used this chain.
++        """E116: tell the eviction orders that a request used this chain.
+ 
+         Args:
+             model_name: Model of the chunks.
+@@ -698,6 +698,8 @@ class StorageManager:
+         self._l2_eviction_controller.meow_note_use(
+             model_name, cache_salt, chunk_hashes, tier
+         )
++        for controller in self._eviction_controllers:
++            controller.meow_note_use(model_name, cache_salt, chunk_hashes, tier)
+ 
+     def query_prefetch_status(self, handle: PrefetchHandle) -> PrefetchResult | None:
+         """

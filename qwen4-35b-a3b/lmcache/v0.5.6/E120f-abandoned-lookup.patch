@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E120f: a request that ends before its lookup is read gives
+ the locks back
+
+A caller that leaves while its prompt is looked up or loaded left the lookup's job in the server for
+good, and its chunks stayed locked in the memory tier for 300 s. Backport of upstream #7007
+(cd4984b6). It differs in _publish_result: the locks to give back are taken from the result's
+owners. No switch.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E120f.
+---
+ .../prefetch_controller.py                    | 58 +++++++++++++++++--
+ lmcache/v1/distributed/storage_manager.py     | 28 +++++++++
+ lmcache/v1/multiprocess/modules/lookup.py     | 34 ++++++++++-
+ 3 files changed, 114 insertions(+), 6 deletions(-)
+
+diff --git a/lmcache/v1/distributed/storage_controllers/prefetch_controller.py b/lmcache/v1/distributed/storage_controllers/prefetch_controller.py
+index 82e1d2f..ce4fffa 100644
+--- a/lmcache/v1/distributed/storage_controllers/prefetch_controller.py
++++ b/lmcache/v1/distributed/storage_controllers/prefetch_controller.py
+@@ -547,6 +547,9 @@ class PrefetchController(StorageControllerInterface):
+         self._prefetch_results_lock = threading.Lock()
+         self._prefetch_results_cv = threading.Condition(self._prefetch_results_lock)
+         self._completed_results: dict[PrefetchRequestId, PrefetchResult] = {}
++        # Requests whose result is not yet published and is still wanted by a
++        # caller (not abandoned).  Guarded by the results lock.
++        self._requests_awaiting_result: set[PrefetchRequestId] = set()
+ 
+         # Map eventfds to adapter indices for quick lookup in poll.
+         # Relies on the L2AdapterInterface contract that every adapter
+@@ -635,6 +638,8 @@ class PrefetchController(StorageControllerInterface):
+         with self._submission_lock:
+             request_id = self._next_request_id
+             self._next_request_id += 1
++        with self._prefetch_results_lock:
++            self._requests_awaiting_result.add(request_id)
+ 
+         if skip_l2 or not self._l2_adapters:
+             request = _build_request(request_id, spec)
+@@ -692,6 +697,28 @@ class PrefetchController(StorageControllerInterface):
+                 lambda: request_id in self._completed_results, timeout=timeout
+             )
+ 
++    def abandon_prefetch_request(
++        self, request_id: PrefetchRequestId
++    ) -> dict[ObjectKey, int]:
++        """
++        Give up a prefetch request whose result nobody will retrieve.
++
++        Thread-safe. A finished request loses its result; one in progress
++        releases every lock it holds when it finishes and publishes no
++        result; one already retrieved is left unchanged.
++
++        Args:
++            request_id: The request ID from submit_prefetch_request.
++
++        Returns:
++            The read locks the caller now holds and must release, as key to
++            the id of the L1 manager holding it; empty when there are none.
++        """
++        with self._prefetch_results_lock:
++            self._requests_awaiting_result.discard(request_id)
++            result = self._completed_results.pop(request_id, None)
++        return result.l1_owners if result is not None else {}
++
+     def report_status(self) -> dict:
+         """Return a status dict for the prefetch controller."""
+         is_healthy = self._thread.is_alive()
+@@ -1871,11 +1898,34 @@ class PrefetchController(StorageControllerInterface):
+     def _publish_result(
+         self, request: InFlightPrefetchRequest, result: PrefetchResult
+     ) -> None:
+-        """Store the request's result and wake any waiter."""
++        """Store the request's result and wake any waiter.
++
++        If the request was abandoned, nothing is stored and the read locks its
++        hit retained are released here, since no caller will release them.
++
++        Args:
++            request: The request whose result is ready.
++            result: The result to publish.
++        """
+         with self._prefetch_results_lock:
+-            self._completed_results[request.request_id] = result
+-            # Wake any WAIT_PREFETCH_STATUS handler blocked on this result.
+-            self._prefetch_results_cv.notify_all()
++            abandoned = request.request_id not in self._requests_awaiting_result
++            if not abandoned:
++                self._requests_awaiting_result.remove(request.request_id)
++                self._completed_results[request.request_id] = result
++                # Wake any WAIT_PREFETCH_STATUS handler blocked on this result.
++                self._prefetch_results_cv.notify_all()
++        if not abandoned:
++            return
++        # ``l1_owners`` and not the locked map: here _finish_request leaves in
++        # the map the cells beyond the hit, which it has already released.
++        for manager in self._l1_managers.values():
++            keys = [
++                key
++                for key, owner in result.l1_owners.items()
++                if owner == manager.l1_manager_id
++            ]
++            if keys:
++                manager.finish_read(keys, read_locks=request.num_kv_readers)
+ 
+     def _abort_request(self, request: InFlightPrefetchRequest) -> None:
+         """Give up on a request after an error: return everything it holds,
+diff --git a/lmcache/v1/distributed/storage_manager.py b/lmcache/v1/distributed/storage_manager.py
+index 2e7350f..1db00d0 100644
+--- a/lmcache/v1/distributed/storage_manager.py
++++ b/lmcache/v1/distributed/storage_manager.py
+@@ -740,6 +740,34 @@ class StorageManager:
+             )
+         return result
+ 
++    def abandon_prefetch_task(self, handle: PrefetchHandle) -> dict[ObjectKey, int]:
++        """
++        Give up a prefetch task whose status nobody will query.
++
++        Args:
++            handle (PrefetchHandle): The handle of the prefetch task.
++
++        Returns:
++            The read locks the caller must release (e.g. with
++            finish_read_prefetched), as key to the id of the L1 manager
++            holding it. Empty while the task is in progress, which then
++            releases them itself, and after its result was queried.
++
++        Note:
++            Keys of a task older than their L1 manager's read-lock TTL are
++            left out: the lock has expired or been extended by other
++            readers, and releasing it could take a later reader's lock.
++        """
++        l1_owners = self._prefetch_controller.abandon_prefetch_request(
++            handle.prefetch_request_id
++        )
++        task_age = time.monotonic() - handle.submit_time
++        return {
++            key: owner
++            for key, owner in l1_owners.items()
++            if task_age < self._l1_managers_by_id[owner].config.read_ttl_seconds
++        }
++
+     def wait_prefetch_status(
+         self,
+         handle: PrefetchHandle,
+diff --git a/lmcache/v1/multiprocess/modules/lookup.py b/lmcache/v1/multiprocess/modules/lookup.py
+index fe21730..d1524de 100644
+--- a/lmcache/v1/multiprocess/modules/lookup.py
++++ b/lmcache/v1/multiprocess/modules/lookup.py
+@@ -26,6 +26,7 @@ from lmcache.v1.mp_observability.otel_init import register_gauge
+ from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+ from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+ from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
++from lmcache.v1.multiprocess.session import Session
+ from lmcache.v1.multiprocess.token_hasher import TokenHasher
+ 
+ logger = init_logger(__name__)
+@@ -137,6 +138,7 @@ class LookupModule:
+         self._ctx = ctx
+         self._prefetch_jobs: dict[str, _PrefetchJob] = {}
+         self._prefetch_job_lock = threading.Lock()
++        ctx.session_manager.destroy_listeners.append(self._release_unconsumed_lookup)
+         self._setup_metrics()
+ 
+     @property
+@@ -155,8 +157,10 @@ class LookupModule:
+         }
+ 
+     def close(self) -> None:
+-        """Release resources owned by this module (no-op)."""
+-        pass
++        """Stop releasing the unconsumed lookups of destroyed sessions."""
++        listeners = self._ctx.session_manager.destroy_listeners
++        if self._release_unconsumed_lookup in listeners:
++            listeners.remove(self._release_unconsumed_lookup)
+ 
+     # -----------------------------------------------------------------
+     # Handlers
+@@ -643,6 +647,32 @@ class LookupModule:
+ 
+         return found_count
+ 
++    def _release_unconsumed_lookup(self, session: Session) -> None:
++        """Drop the destroyed session's lookup job if its result was never
++        queried, and release the read locks it retained.
++
++        A queried lookup has no job left: the retrieve or FREE_LOOKUP_LOCKS
++        releases it, and releasing here too could strip another reader's lock.
++
++        Raises:
++            ValueError: If locks are handed back but the session has no
++                lookup key to release them with.
++        """
++        with self._prefetch_job_lock:
++            job = self._prefetch_jobs.pop(session.request_id, None)
++        if job is None:
++            return
++        l1_owners = self._ctx.storage_manager.abandon_prefetch_task(job.handle)
++        if not l1_owners:
++            return
++        if session.lookup_ipc_key is None:
++            raise ValueError(f"Session {session.request_id} has no lookup key")
++        self._ctx.storage_manager.finish_read_prefetched(
++            list(l1_owners),
++            read_locks=session.lookup_ipc_key.require_num_kv_readers(),
++            l1_owners=l1_owners,
++        )
++
+     def _active_prefetch_count(self) -> int:
+         """Return the number of active prefetch jobs (thread-safe)."""
+         with self._prefetch_job_lock:

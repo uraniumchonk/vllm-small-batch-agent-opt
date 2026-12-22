@@ -8,3 +8,15 @@ E041-lookup-stop-on-none.patch
 E078-qwen4-kv-groups.patch
 E084-report-stored-states.patch
 E085-retrieve-relock.patch
+# Older switches of the v2 builds (E093, E101), then v2.4 to v2.6 (2026-12-22 and 12-23)
+E093-offer-pin.patch
+E101-hit-offer.patch
+E115l-request-ids-block.patch
+E115m-server-back-and-gone.patch
+E116-l2-tiers.patch
+E117-late-transfers.patch
+E118-l1-tier.patch
+E120e-wrong-parameters.patch
+E120f-abandoned-lookup.patch
+E120g-session-prefix.patch
+E122-ended-engine-memory.patch

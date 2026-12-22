@@ -1,0 +1,330 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E093: a recurrent state is stored only from a block that is
+ held for it
+
+LMCACHE_MEOW_OFFER_PIN=1 (vLLM process; unset = as before; new-API state groups only):
+- a STORE takes recurrent states only from the offers of the scheduler pass that made them; a
+  position whose state is missing in one state group is left out in all of them;
+- every state block that a STORE reads is held in vLLM's block pool until the receipts of all
+  writers are there (E084) or the request has finished sending;
+- the bound of a store also takes vLLM's computed position (as upstream #5911), so the last full
+  chunk of a prompt is stored in the step that computes it.
+Once a minute at most the connector logs its totals ("E093 stats").
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E093.
+---
+ .../integration/vllm/lmcache_mp_connector.py  | 176 +++++++++++++++++-
+ .../integration/vllm/lmcache_mp_metadata.py   |  13 ++
+ 2 files changed, 181 insertions(+), 8 deletions(-)
+
+diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
+index 7798111..805c105 100644
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -158,6 +158,12 @@ _MEOW_EVICT_STORED = os.environ.get("LMCACHE_MEOW_EVICT_STORED") == "1"
+ # E084: bound on reports waiting for vLLM to take them (vLLM drains every
+ # step; the bound only matters when VLLM_MEOW_KV_EVICT_STORED is not set).
+ _E084_READY_CAP = 1 << 16
++# E093: with LMCACHE_MEOW_OFFER_PIN=1 (new-API state groups only) a STORE op
++# reads a boundary state only through an offer made in the same scheduler
++# pass, and every state block it reads stays pinned (BlockPool.touch) until
++# the op's receipts or finished_sending; the store bound also takes vLLM's
++# computed position (upstream #5911). Unset: unchanged.
++_MEOW_OFFER_PIN = os.environ.get("LMCACHE_MEOW_OFFER_PIN") == "1"
+ 
+ 
+ def _e084_writer_count(parallel_strategy) -> int:
+@@ -856,6 +862,17 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             # from vLLM's boundary_state_offloads (new API only).
+             self._e078_offers: dict[str, dict[int, dict[int, int]]] = {}
+             self._e078_stats = {"offers": 0, "used": 0, "missing": 0, "dropped": 0}
++            # E093 (LMCACHE_MEOW_OFFER_PIN=1): this pass's offers, the op
++            # numbers (as the workers count them), pins per op and per block.
++            self._e093_on = _MEOW_OFFER_PIN and bool(self._e078_state_groups)
++            if self._e093_on:
++                self._e078_stats["expired"] = 0
++            self._e093_fresh: dict[str, dict[int, dict[int, int]]] = {}
++            self._e093_seq: dict[str, int] = {}
++            self._e093_pins: dict[tuple[str, int], list[int]] = {}
++            self._e093_receipts: dict[tuple[str, int], int] = {}
++            self._e093_pin_count: dict[int, int] = {}
++            self._e093_stats = {"pinned": 0, "unpinned": 0, "no_pool": 0}
+             # Worker events aggregated per step, awaiting take_events().
+             self._kv_cache_events: list[KVCacheEvent] = []
+             # E062 (upstream LMCache #5938): requests whose request_finished
+@@ -1725,6 +1742,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             for request_id in connector_output.finished_sending or ():
+                 self._e084_release(request_id)
+ 
++        if self._e093_on:
++            meta = connector_output.kv_connector_worker_meta
++            if not self.lazy_offload and isinstance(meta, LMCacheMPWorkerMetadata):
++                self._e093_receipts_in(meta.completed_store_requests)
++            for request_id in connector_output.finished_sending or ():
++                self._e093_release(request_id)
++
+         if not self.lazy_offload:
+             return
+         meta = connector_output.kv_connector_worker_meta
+@@ -1800,6 +1824,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         # Notify LMCache to end the session for this request
+         self.scheduler_adapter.end_session(request.request_id)
+         self._e084_seq.pop(request.request_id, None)
++        if self._e093_on:
++            self._e093_seq.pop(request.request_id, None)
++            if not delay_free and not self._e084_on:
++                # No finished_sending and no receipts will come; a store from
++                # before a preemption was flushed before that step's forward.
++                self._e093_release(request.request_id)
+         if delay_free:
+             self._delay_free_req_ids.add(request.request_id)
+         elif self._e084_on:
+@@ -1915,6 +1945,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         gone |= set(getattr(scheduler_output, "finished_req_ids", None) or ())
+         for req_id in gone:
+             self._e078_offers.pop(req_id, None)
++        if self._e093_on:
++            # E093: only this pass's offers may be read by this pass's stores.
++            self._e093_fresh = {}
+         stats = self._e078_stats
+         for req_id, entries in offloads.items():
+             if req_id in gone or req_id not in self.request_trackers:
+@@ -1937,6 +1970,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                     stats["dropped"] += 1
+                     continue
+                 per_req.setdefault(group_id, {})[boundary] = block_id
++                if self._e093_on:
++                    self._e093_fresh.setdefault(req_id, {}).setdefault(
++                        group_id, {}
++                    )[boundary] = block_id
+                 stats["offers"] += 1
+ 
+     def _e078_get_store_metadata(self, tracker, lmcache_tokens_per_chunk: int):
+@@ -1958,14 +1995,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             return None
+         op = r_meta.op
+         offers = self._e078_offers.get(tracker.request_id, {})
+-        used, missing = e078_fill_state_block_ids(
+-            op.block_ids,
+-            self._e078_state_groups,
+-            offers,
+-            self._group_tokens_per_block,
+-            op.start,
+-            op.end,
+-        )
++        if self._e093_on:
++            used, missing, expired = self._e093_fill(tracker.request_id, op, offers)
++            self._e078_stats["expired"] += expired
++        else:
++            used, missing = e078_fill_state_block_ids(
++                op.block_ids,
++                self._e078_state_groups,
++                offers,
++                self._group_tokens_per_block,
++                op.start,
++                op.end,
++            )
+         # Boundaries at or below the stored range are never needed again.
+         for group_offers in offers.values():
+             for boundary in [b for b in group_offers if b <= op.end]:
+@@ -1984,6 +2025,101 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         )
+         return r_meta
+ 
++    def _e093_fill(self, request_id: str, op, offers) -> tuple[int, int, int]:
++        """E093: fill state ids only from offers made in this pass.
++
++        A position whose state is missing in any state group is null in every
++        state group, so no chunk is stored with part of its state (the server
++        stores an object group unless all its ids are null, #6545). A null
++        position where some group holds an offer from an earlier pass counts
++        as ``expired``: vLLM may have freed that block since (its offer
++        contract covers one pass), so it is never read.
++
++        Returns:
++            ``(used, missing, expired)`` counted per state group and position.
++        """
++        groups = self._e078_state_groups
++        tpb = self._group_tokens_per_block
++        e078_fill_state_block_ids(
++            op.block_ids,
++            groups,
++            self._e093_fresh.get(request_id, {}),
++            tpb,
++            op.start,
++            op.end,
++        )
++        used = missing = expired = 0
++        n = min(len(op.block_ids[g]) for g in groups)
++        for j in range(n):
++            if all(op.block_ids[g][j] for g in groups):
++                used += len(groups)
++                continue
++            stale = False
++            for g in groups:
++                op.block_ids[g][j] = 0
++                stale = stale or (op.start + (j + 1) * tpb[g]) in offers.get(g, {})
++            if stale:
++                expired += len(groups)
++            else:
++                missing += len(groups)
++        return used, missing, expired
++
++    def _e093_pin_store(self, request_id: str, op) -> None:
++        """E093: number the STORE op as the workers do and pin the state
++        blocks it reads until its receipts or finished_sending."""
++        seq = self._e093_seq.get(request_id, 0) + 1
++        self._e093_seq[request_id] = seq
++        ids = [b for g in self._e078_state_groups for b in op.block_ids[g] if b]
++        if not ids:
++            return
++        pool = self._gpu_block_pool
++        if pool is None:
++            self._e093_stats["no_pool"] += len(ids)
++            return
++        pool.touch([pool.blocks[b] for b in ids])
++        self._e093_pins[(request_id, seq)] = ids
++        for b in ids:
++            self._e093_pin_count[b] = self._e093_pin_count.get(b, 0) + 1
++        self._e093_stats["pinned"] += len(ids)
++
++    def _e093_unpin(self, key: tuple[str, int]) -> None:
++        ids = self._e093_pins.pop(key, None)
++        self._e093_receipts.pop(key, None)
++        if not ids or self._gpu_block_pool is None:
++            return
++        pool = self._gpu_block_pool
++        pool.free_blocks([pool.blocks[b] for b in ids])
++        for b in ids:
++            left = self._e093_pin_count.get(b, 1) - 1
++            if left > 0:
++                self._e093_pin_count[b] = left
++            else:
++                self._e093_pin_count.pop(b, None)
++        self._e093_stats["unpinned"] += len(ids)
++
++    def _e093_receipts_in(self, completed: dict[str, int]) -> None:
++        """E093: an op is unpinned once every writer worker sent its receipt,
++        success (``request\\0op``) or failure (``request\\0op\\0x``)."""
++        for key, count in completed.items():
++            if key.endswith("\0x"):
++                key = key[:-2]
++            request_id, sep, seq_str = key.rpartition("\0")
++            if not sep or not seq_str.isdigit():
++                continue
++            op_key = (request_id, int(seq_str))
++            if op_key not in self._e093_pins:
++                continue
++            done = self._e093_receipts.get(op_key, 0) + count
++            if done >= self._e084_workers:
++                self._e093_unpin(op_key)
++            else:
++                self._e093_receipts[op_key] = done
++
++    def _e093_release(self, request_id: str) -> None:
++        """E093: every store of the request has ended (finished_sending)."""
++        for op_key in [k for k in self._e093_pins if k[0] == request_id]:
++            self._e093_unpin(op_key)
++
+     def _e084_record_store(self, request_id: str, op) -> None:
+         """E084: remember the state blocks this store op reads.
+ 
+@@ -2102,6 +2238,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                         self._e084_workers,
+                     )
+                     self._e084_logged = snap
++                if getattr(self, "_e093_on", False):
++                    snap93 = (
++                        tuple(self._e078_stats.values()),
++                        tuple(self._e093_stats.values()),
++                    )
++                    if snap93 != getattr(self, "_e093_logged", None):
++                        logger.info(
++                            "E093 stats e078=%s e093=%s",
++                            self._e078_stats,
++                            self._e093_stats,
++                        )
++                        self._e093_logged = snap93
+                 self._e084_log_at = now
+         return ready
+ 
+@@ -2162,6 +2310,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+ 
+             num_new_tokens = scheduler_output.num_scheduled_tokens[new_request.req_id]
+             request_tracker.increase_num_scheduled_tokens(num_new_tokens)
++            if self._e093_on:
++                request_tracker.update_num_engine_computed_tokens(
++                    new_request.num_computed_tokens, num_new_tokens
++                )
+ 
+             if not self._can_store:
+                 continue
+@@ -2179,6 +2331,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                     request_tracker.store_scheduled = True
+                     if self._e084_on:
+                         self._e084_record_store(request_tracker.request_id, r_meta.op)
++                    if self._e093_on:
++                        self._e093_pin_store(request_tracker.request_id, r_meta.op)
+ 
+     def _process_cached_requests(
+         self,
+@@ -2204,6 +2358,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             # stay consistent with _process_new_requests.
+             num_new_tokens = scheduler_output.num_scheduled_tokens[request_id]
+             request_tracker.increase_num_scheduled_tokens(num_new_tokens)
++            if self._e093_on:
++                request_tracker.update_num_engine_computed_tokens(
++                    cached_reqs.num_computed_tokens[idx], num_new_tokens
++                )
+ 
+             if not self._can_store:
+                 continue
+@@ -2222,6 +2380,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                     request_tracker.store_scheduled = True
+                     if self._e084_on:
+                         self._e084_record_store(request_tracker.request_id, r_meta.op)
++                    if self._e093_on:
++                        self._e093_pin_store(request_tracker.request_id, r_meta.op)
+ 
+     def _report_block_allocation_deltas(
+         self,
+diff --git a/lmcache/integration/vllm/lmcache_mp_metadata.py b/lmcache/integration/vllm/lmcache_mp_metadata.py
+index 8fe83fd..d317289 100644
+--- a/lmcache/integration/vllm/lmcache_mp_metadata.py
++++ b/lmcache/integration/vllm/lmcache_mp_metadata.py
+@@ -99,6 +99,9 @@ class LMCacheMPRequestTracker:
+         self.store_scheduled = False
+         self.num_vllm_hit_tokens = 0
+         self.num_lmcache_hit_tokens = 0
++        # E093 (upstream #5911): vLLM's computed-prefix end after this step;
++        # only set with LMCACHE_MEOW_OFFER_PIN=1, else it stays 0.
++        self.num_engine_computed_tokens = 0
+         self.state = LMCacheMPRequestState.PREFETCHING
+         self.mm_adjusted_prompt_ids = []
+         mm_hashes, mm_positions = extract_mm_features(request)
+@@ -136,6 +139,13 @@ class LMCacheMPRequestTracker:
+     def increase_num_scheduled_tokens(self, num_new_tokens: int):
+         self.num_scheduled_tokens += num_new_tokens
+ 
++    def update_num_engine_computed_tokens(
++        self, num_computed_tokens: int, num_new_tokens: int
++    ):
++        """E093 (upstream #5911): record vLLM's computed-prefix end for the
++        current step."""
++        self.num_engine_computed_tokens = num_computed_tokens + num_new_tokens
++
+     def increase_num_stored_tokens(self, num_new_tokens: int):
+         """Increase the number of stored tokens for the current request
+         This function will be called when processing the cached requests.
+@@ -278,6 +288,9 @@ class LMCacheMPRequestMetadata:
+         computed_tokens = tracker.num_scheduled_tokens + max(
+             tracker.num_vllm_hit_tokens, tracker.num_lmcache_hit_tokens
+         )
++        # E093 (upstream #5911): lower bound by vLLM's real computed position;
++        # the floored hit above lags it by (local hit mod chunk). 0 when unset.
++        computed_tokens = max(computed_tokens, tracker.num_engine_computed_tokens)
+         # Each group covers ``len(block_ids) * tokens_per_block`` tokens; the
+         # storable prefix is bounded by the least-covered group (e.g.
+         # gemma-4 sliding: one 32-token ID covers 2x the tokens of a

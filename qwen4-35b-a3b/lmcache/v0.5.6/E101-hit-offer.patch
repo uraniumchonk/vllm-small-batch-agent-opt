@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E101: a request offers the state at the end of its cached
+ prefix, too
+
+LMCACHE_MEOW_HIT_OFFER=1 (vLLM process; unset = as before): vLLM offers only the states that a
+request caches itself. A request whose prefix hit ends on a block boundary of the state groups now
+offers its own hit block once, in its first pass, so that the chunks it stores up to the hit carry
+their state.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E101.
+---
+ .../integration/vllm/lmcache_mp_connector.py  | 55 +++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+
+diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
+index 805c105..314de42 100644
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -164,6 +164,11 @@ _E084_READY_CAP = 1 << 16
+ # the op's receipts or finished_sending; the store bound also takes vLLM's
+ # computed position (upstream #5911). Unset: unchanged.
+ _MEOW_OFFER_PIN = os.environ.get("LMCACHE_MEOW_OFFER_PIN") == "1"
++# E101: a request whose GPU prefix hit ends on a state-group block boundary
++# offers its own hit block (the state after the hit) once, in its first pass, so
++# the chunks it stores up to the hit carry state (vLLM offers only boundaries the
++# request caches itself).
++_MEOW_HIT_OFFER = os.environ.get("LMCACHE_MEOW_HIT_OFFER") == "1"
+ 
+ 
+ def _e084_writer_count(parallel_strategy) -> int:
+@@ -1631,6 +1636,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             tracker.append_block_ids(
+                 tuple(new_block_ids), self._mamba_relocation_window
+             )
++        if (
++            _MEOW_HIT_OFFER
++            and self._e078_state_groups
++            and not any(existing_counts.values())
++            and tracker.num_vllm_hit_tokens > tracker.num_lmcache_hit_tokens
++        ):
++            self._e101_stash_hit_offer(request.request_id, blocks, tracker.num_vllm_hit_tokens)
+ 
+         # Update the state of the tracker
+         if tracker.state == LMCacheMPRequestState.BYPASS_LMCACHE:
+@@ -1929,6 +1941,37 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+     ##############################
+     # Helper functions
+     ##############################
++    def _e101_stash_hit_offer(self, request_id: str, blocks, hit: int) -> None:
++        """E101: keep the request's hit block per state group when every
++        state group holds the exact state after ``hit`` tokens."""
++        offs: dict[int, int] = {}
++        groups_blocks = getattr(blocks, "blocks", ()) or ()
++        for g in self._e078_state_groups:
++            tpb = (
++                self._group_tokens_per_block[g]
++                if 0 <= g < len(self._group_tokens_per_block)
++                else 0
++            )
++            if tpb <= 0 or hit % tpb or g >= len(groups_blocks):
++                return
++            idx = hit // tpb - 1
++            gb = groups_blocks[g]
++            if idx < 0 or idx >= len(gb):
++                return
++            blk = gb[idx]
++            if (
++                getattr(blk, "is_null", False)
++                or not blk.block_id
++                or getattr(blk, "block_hash", None) is None
++                or getattr(blk, "block_hash_num_tokens", None) != hit
++            ):
++                return
++            offs[g] = blk.block_id
++        if offs:
++            if not hasattr(self, "_e101_hit_offers"):
++                self._e101_hit_offers = {}
++            self._e101_hit_offers[request_id] = (hit, offs)
++
+     def _e078_ingest_offers(self, scheduler_output: SchedulerOutput) -> None:
+         """E078: record this step's boundary-state offers per request.
+ 
+@@ -1948,6 +1991,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         if self._e093_on:
+             # E093: only this pass's offers may be read by this pass's stores.
+             self._e093_fresh = {}
++        pending = getattr(self, "_e101_hit_offers", None)
++        if pending:
++            self._e101_hit_offers = {}
++            for req_id, (hit, offs) in pending.items():
++                if req_id in gone or req_id not in self.request_trackers:
++                    continue
++                per_req = self._e078_offers.setdefault(req_id, {})
++                for g, bid in offs.items():
++                    per_req.setdefault(g, {})[hit] = bid
++                    if self._e093_on:
++                        self._e093_fresh.setdefault(req_id, {}).setdefault(g, {})[hit] = bid
++                self._e078_stats["hit_offers"] = self._e078_stats.get("hit_offers", 0) + 1
+         stats = self._e078_stats
+         for req_id, entries in offloads.items():
+             if req_id in gone or req_id not in self.request_trackers:

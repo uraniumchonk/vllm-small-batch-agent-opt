@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E122: the memory of an engine whose process has ended goes
+ back at once
+
+An engine that is killed, or ends before it says goodbye, left its KV cache on the card until it had
+been silent for 120 to 150 s, and the next engine could not start for want of it. The fence (E117)
+knows when the process has ended: the reaper looks every 5 s and takes the memory back when the
+transfers of that worker are done. No switch.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E122.
+---
+ .../modules/lmcache_driven_transfer.py        | 37 ++++++++++++++++++-
+ lmcache/v1/multiprocess/modules/management.py |  3 +-
+ 2 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+index 14c5fcd..e3e21e5 100644
+--- a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
++++ b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+@@ -547,6 +547,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+ 
+         A ping-proven instance is judged against ``reap_timeout_s``; one
+         that has never pinged against the larger ``registration_grace_s``.
++        One whose process has ended is reaped at once (E122).
+ 
+         Args:
+             reap_timeout_s: Silence budget for ping-proven instances.
+@@ -556,7 +557,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+             The instance IDs reaped this scan.
+         """
+         now = time.monotonic()
+-        reaped: list[tuple[int, ContextEntry]] = []
++        reaped = self._pop_ended()
+         with self._lock:
+             stale_ids = [
+                 iid
+@@ -587,6 +588,40 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+             self._release_entries(entries)
+         return reaped_ids
+ 
++    def _pop_ended(self) -> list[tuple[int, ContextEntry]]:
++        """E122: take out the instances whose process has ended (its fence says so).
++
++        An engine that is killed, or that ends before it says goodbye, left its KV
++        cache on the card until it had been silent for the reap timeout: 7 GB of a
++        24 GB card for 150 s, in which the next engine does not start.
++
++        Returns:
++            Instance IDs and entries; nothing else refers to an entry any more.
++        """
++        with self._lock:
++            tracked = list(self._cache_contexts)
++        ended: list[tuple[int, ContextEntry]] = []
++        for iid in tracked:
++            fence = self._fences.get(iid)
++            if fence is None or not fence.worker_is_gone():
++                continue
++            # While this is held no handler works for the instance, and later ones no
++            # longer find it.
++            lock = self._transfer_locks[iid]
++            if not lock.acquire(blocking=False):
++                continue
++            try:
++                last = self._last_transfers.get(iid)
++                if last is not None and not last[0].query_event(last[1]):
++                    continue
++                with self._lock:
++                    if iid in self._cache_contexts:
++                        ended.append((iid, self._cache_contexts.pop(iid)))
++            finally:
++                lock.release()
++            logger.warning("E122: the process of GPU instance %d has ended", iid)
++        return ended
++
+     def _release_entries(self, entries: list[ContextEntry]) -> None:
+         """Release a batch of entries and reclaim their device memory.
+ 
+diff --git a/lmcache/v1/multiprocess/modules/management.py b/lmcache/v1/multiprocess/modules/management.py
+index 0dbd2b6..95988e8 100644
+--- a/lmcache/v1/multiprocess/modules/management.py
++++ b/lmcache/v1/multiprocess/modules/management.py
+@@ -63,11 +63,12 @@ class ManagementModule:
+         # Periodic reaper, started only when reaping is enabled and there is
+         # something to scan. Scans every reap_timeout/4, so an instance is
+         # reaped between timeout and timeout + interval after its last signal.
++        # E122: every 5 s at least, for those whose process has ended.
+         self._reaper: PeriodicThread | None = None
+         if self._reap_timeout > 0 and self._liveness_targets:
+             reaper = create_periodic_thread(
+                 name="lmcache-mp-worker-reaper",
+-                interval=self._reap_timeout / 4,
++                interval=min(self._reap_timeout / 4, 5.0),
+                 execute_fn=self._reap_cycle,
+                 level=ThreadLevel.MEDIUM,
+             )

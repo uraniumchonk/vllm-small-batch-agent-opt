@@ -1,0 +1,740 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E116: the disk tier evicts by class of caller
+
+LMCACHE_MEOW_TIER=1 (server; unset = the LRU as before): the chunks that requests tagged
+kv_transfer_params {"lmcache.meow_tier": 0} used most recently, up to
+LMCACHE_MEOW_TIER_RESERVE_GB (150), go only when nothing else is left; the rest goes by last use,
+whoever made it. A use is a lookup or the end of a request, not only a read from the disk. The
+chunks of one use leave deepest first. Order and class are kept in meow-order.jsonl over a restart
+(saved every LMCACHE_MEOW_TIER_SAVE_S seconds, 60).
+Without the switch, too: a file that cannot be removed no longer ends eviction for good, and a key
+stored again during a pass is not lost to the policy.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E116.
+---
+ .../distributed/eviction_policy/meow_tier.py  | 455 ++++++++++++++++++
+ .../nixl_store_dynamic_l2_adapter.py          |  42 +-
+ .../eviction_controller.py                    |  51 +-
+ lmcache/v1/distributed/storage_manager.py     |  15 +
+ lmcache/v1/multiprocess/modules/lookup.py     |  19 +
+ 5 files changed, 568 insertions(+), 14 deletions(-)
+ create mode 100644 lmcache/v1/distributed/eviction_policy/meow_tier.py
+
+diff --git a/lmcache/v1/distributed/eviction_policy/meow_tier.py b/lmcache/v1/distributed/eviction_policy/meow_tier.py
+new file mode 100644
+index 0000000..ea1bee7
+--- /dev/null
++++ b/lmcache/v1/distributed/eviction_policy/meow_tier.py
+@@ -0,0 +1,455 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E116: the L2 layer evicts by class of caller.
++
++Switch: ``LMCACHE_MEOW_TIER=1``. Unset, nothing here runs and L2 keeps the
++configured policy.
++
++What upstream's L2 LRU does, and what this changes:
++
++1. One list for all callers, so a batch job of a few hours pushes out the
++   conversations of everybody else. Here a request may carry the tag
++   ``kv_transfer_params: {"lmcache.meow_tier": 0}`` (what stands in front of the
++   engine writes it for the agents that go first). The chunks those requests used most recently, up to
++   ``LMCACHE_MEOW_TIER_RESERVE_GB`` (150), are evicted only when nothing else is
++   left. Everything else goes by age, whoever it belongs to: the reserve is
++   not a partition, batch work fills whatever the tagged requests leave empty.
++2. Only a read from the disk moves a key in upstream's list. A conversation that
++   is served from the card or from memory all day looks unused and goes first.
++   Here every lookup and every finished request marks its whole chain as used.
++3. Upstream orders the list by the time of the store calls, so the head of a long
++   prompt is the oldest part and goes first, which makes the rest useless. Here
++   the chunks of one use leave deepest first.
++4. After a restart upstream orders the files by their mtime, which is the time of
++   the store. Here order, class and depth are kept in ``meow-order.jsonl`` in the
++   L2 folder, written once a minute when something changed and at the stop.
++
++The unit is the chunk (the hash of a prefix of tokens), not the object: the
++attention and state objects of both cards leave together, since a hit needs them
++all.
++"""
++
++# Standard
++from collections import OrderedDict, deque
++from collections.abc import Callable, Mapping
++from typing import Any
++import json
++import os
++import threading
++import time
++
++# First Party
++from lmcache.logging import init_logger
++from lmcache.v1.distributed.api import ObjectKey
++from lmcache.v1.distributed.eviction import EvictionPolicy, L2EvictionPolicy
++from lmcache.v1.distributed.internal_api import (
++    EvictionAction,
++    EvictionDestination,
++)
++
++logger = init_logger(__name__)
++
++
++
++def _env_number(name: str, default: float) -> float:
++    """A number from the environment; a malformed one is reported and ignored."""
++    text = os.environ.get(name)
++    if not text:
++        return default
++    try:
++        return float(text)
++    except ValueError:
++        logger.error("E116: %s=%r is no number, %s is used", name, text, default)
++        return default
++
++
++ENABLED = os.environ.get("LMCACHE_MEOW_TIER") == "1"
++RESERVE_BYTES = int(_env_number("LMCACHE_MEOW_TIER_RESERVE_GB", 150) * 1e9)
++SAVE_EVERY_S = _env_number("LMCACHE_MEOW_TIER_SAVE_S", 60)
++TIER_KEY = "lmcache.meow_tier"
++ORDER_FILE = "meow-order.jsonl"
++
++# Chunks that were used but are not on the disk (yet). The longest prompt has
++# 240 chunks; a store reaches the disk seconds after the lookup.
++_NOTED_MAX = 50_000
++# Uses that wait for the next second's pass. More than this means that the pass
++# has stopped; the oldest are dropped.
++_NOTES_MAX = 20_000
++
++OWNER, OTHERS = 0, 1
++ChunkId = tuple[bytes, str, str]
++
++
++def tier_of(request_configs: Mapping[str, Any] | None) -> int:
++    """Class of a request: 0 for the tag 0, 1 for anything else."""
++    tag = request_configs.get(TIER_KEY) if request_configs else None
++    return OWNER if tag == 0 and tag is not False else OTHERS
++
++
++def _chunk_id(key: ObjectKey) -> ChunkId:
++    return key.chunk_hash, key.cache_salt, key.model_name
++
++
++class _Chunk:
++    """What L2 holds of one chunk."""
++
++    __slots__ = ("tier", "used", "depth", "objs", "size")
++
++    def __init__(self, tier: int, used: float, depth: int) -> None:
++        self.tier = tier
++        self.used = used
++        self.depth = depth
++        self.objs: dict[ObjectKey, int] = {}
++        self.size = 0
++
++
++class MeowTierEvictionPolicy(EvictionPolicy):
++    """See the module text.
++
++    Args:
++        reserve_bytes: What the tagged requests keep of the store.
++        order_file: Where order, class and depth survive a restart; None keeps
++            them in memory only.
++        save_every_s: Shortest time between two saves.
++        clock: Wall clock in seconds; tests pass their own.
++    """
++
++    def __init__(
++        self,
++        reserve_bytes: int = RESERVE_BYTES,
++        order_file: str | None = None,
++        save_every_s: float = SAVE_EVERY_S,
++        clock: Callable[[], float] = time.time,
++    ) -> None:
++        self._reserve = reserve_bytes
++        self._order_file = order_file
++        self._save_every_s = save_every_s
++        self._clock = clock
++        self._destination = EvictionDestination.DISCARD
++        self._lock = threading.Lock()
++        self._save_lock = threading.Lock()
++        self._chunks: dict[ChunkId, _Chunk] = {}
++        self._noted: OrderedDict[ChunkId, tuple[int, float, int]] = OrderedDict()
++        self._notes: deque[tuple[str, str, list[bytes], int, float]] = deque(
++            maxlen=_NOTES_MAX
++        )
++        self._bytes = [0, 0]
++        self._uses = [0, 0]
++        self._dirty = False
++        self._saved_at = 0.0
++        self._next_save = 0.0
++        self._last_eviction: dict[str, Any] = {}
++
++    # -- uses ----------------------------------------------------------------
++
++    def note_use(
++        self, model_name: str, cache_salt: str, chunk_hashes: list[bytes], tier: int
++    ) -> None:
++        """A request used this chain (``chunk_hashes`` from the prompt's start).
++
++        Called on the request path: it only queues. The chain is marked on the
++        next call that looks at the order, at the latest a second later.
++        """
++        self._notes.append((model_name, cache_salt, chunk_hashes, tier, self._clock()))
++
++    def _apply_notes(self) -> None:
++        """Mark the queued chains as used. The caller holds the lock."""
++        for _ in range(len(self._notes)):  # not those that arrive meanwhile
++            model_name, salt, hashes, tier, used = self._notes.popleft()
++            self._uses[tier] += 1
++            self._dirty = True
++            for depth, chunk_hash in enumerate(hashes):
++                cid = (chunk_hash, salt, model_name)
++                chunk = self._chunks.get(cid)
++                if chunk is None:
++                    old = self._noted.pop(cid, None)
++                    self._noted[cid] = (
++                        tier if old is None else min(tier, old[0]),
++                        used,
++                        depth,
++                    )
++                    continue
++                if tier < chunk.tier:
++                    # Once the owner's, a chunk stays it: a batch request that
++                    # shares a system prompt does not take it away.
++                    self._bytes[chunk.tier] -= chunk.size
++                    self._bytes[tier] += chunk.size
++                    chunk.tier = tier
++                chunk.used = max(chunk.used, used)
++                chunk.depth = depth
++        while len(self._noted) > _NOTED_MAX:
++            self._noted.popitem(last=False)
++
++    # -- what L2 holds -------------------------------------------------------
++
++    def _add(self, key: ObjectKey, size: int, default: tuple[int, float, int]) -> None:
++        """Count one object of L2. The caller holds the lock."""
++        cid = _chunk_id(key)
++        chunk = self._chunks.get(cid)
++        if chunk is None:
++            chunk = self._chunks[cid] = _Chunk(*self._noted.pop(cid, default))
++        grown = size - chunk.objs.get(key, 0)
++        chunk.objs[key] = size
++        chunk.size += grown
++        self._bytes[chunk.tier] += grown
++
++    def on_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
++        """Objects have been written to L2."""
++        with self._lock:
++            self._apply_notes()
++            now = self._clock()
++            for key, size in zip(keys, sizes, strict=True):
++                self._add(key, size, (OTHERS, now, 0))
++            self._dirty = True
++
++    def seed(self, found: list[tuple[ObjectKey, int, float]]) -> None:
++        """Take over the files found in the L2 folder at a start.
++
++        Args:
++            found: Key, size and mtime of every file.
++        """
++        saved_at, order = self._load()
++        known = 0
++        with self._lock:
++            for key, size, mtime in found:
++                cid = _chunk_id(key)
++                was = order.get(cid)
++                if was is None:
++                    default = (OTHERS, mtime, 0)
++                else:
++                    known += 1
++                    tier, used, depth = was
++                    # Written after the last save: the use that wrote it is newer
++                    # than the one on record.
++                    default = (tier, mtime if mtime > saved_at else used, depth)
++                self._add(key, size, default)
++                chunk = self._chunks[cid]
++                chunk.used = max(chunk.used, default[1])
++            owner, others = self._bytes
++        logger.info(
++            "E116 LMCACHE_MEOW_TIER=1: L2 evicts by class, %.0f GB kept for tagged "
++            "requests; %d files on the disk, %d with a known order (owner %.1f GB, "
++            "others %.1f GB), order file %s",
++            self._reserve / 1e9,
++            len(found),
++            known,
++            owner / 1e9,
++            others / 1e9,
++            self._order_file,
++        )
++
++    def on_keys_removed(self, keys: list[ObjectKey]) -> None:
++        with self._lock:
++            for key in keys:
++                cid = _chunk_id(key)
++                chunk = self._chunks.get(cid)
++                size = chunk.objs.pop(key, None) if chunk is not None else None
++                if chunk is None or size is None:
++                    continue
++                chunk.size -= size
++                self._bytes[chunk.tier] -= size
++                if not chunk.objs:
++                    del self._chunks[cid]
++            self._dirty = True
++
++    def on_keys_created(self, keys: list[ObjectKey]) -> None:
++        self.on_keys_stored(keys, [0] * len(keys))
++
++    def on_keys_touched(self, keys: list[ObjectKey]) -> None:
++        """Nothing: a read from the disk belongs to a lookup, which marked the
++        whole chain. Moving only the part that was read would leave the head,
++        served from memory, as the older part."""
++
++    def register_eviction_destination(self, destination: EvictionDestination) -> None:
++        self._destination = destination
++
++    # -- eviction ------------------------------------------------------------
++
++    def get_eviction_actions(
++        self,
++        expected_ratio: float,
++        key_eligible_filter: Callable[[ObjectKey], bool] | None = None,
++        cache_salt: str | None = None,
++    ) -> list[EvictionAction]:
++        """The chunks to delete now, ``expected_ratio`` of the stored bytes.
++
++        Outside the reserve the oldest use goes first, whoever made it, and
++        inside one use the deepest chunk. The reserve follows, in the same order,
++        only when that is not enough.
++        """
++        with self._lock:
++            self._apply_notes()
++            rows = [
++                (c.used, -c.depth, c.tier, c.size, list(c.objs))
++                for c in self._chunks.values()
++            ]
++            held = list(self._bytes)
++        want = sum(held) * max(0.0, min(1.0, expected_ratio))
++        rows.sort(key=lambda r: r[:2])
++        kept: set[int] = set()
++        reserve = self._reserve
++        for i in range(len(rows) - 1, -1, -1):  # the owner's, newest first
++            if rows[i][2] == OWNER:
++                reserve -= rows[i][3]
++                if reserve < 0:
++                    break
++                kept.add(i)
++        order = [i for i in range(len(rows)) if i not in kept] + sorted(kept)
++        keys: list[ObjectKey] = []
++        gone = [0, 0]
++        broke = 0
++        for i in order:
++            if want <= 0:
++                break
++            _, _, tier, size, objs = rows[i]
++            if key_eligible_filter is not None:
++                objs = [k for k in objs if key_eligible_filter(k)]
++                if not objs:
++                    continue
++            keys.extend(objs)
++            gone[tier] += size
++            broke += size if i in kept else 0
++            want -= size
++        if not keys:
++            return []
++        self._last_eviction = {
++            "at": self._clock(),
++            "objects": len(keys),
++            "owner_bytes": gone[OWNER],
++            "others_bytes": gone[OTHERS],
++            "from_reserve_bytes": broke,
++        }
++        logger.info(
++            "E116 L2 eviction: %d objects go, owner %.1f of %.1f GB (%.1f from the "
++            "reserve of %.0f), others %.1f of %.1f GB",
++            len(keys),
++            gone[OWNER] / 1e9,
++            held[OWNER] / 1e9,
++            broke / 1e9,
++            self._reserve / 1e9,
++            gone[OTHERS] / 1e9,
++            held[OTHERS] / 1e9,
++        )
++        return [EvictionAction(keys=keys, destination=self._destination)]
++
++    # -- order file ----------------------------------------------------------
++
++    def tick(self) -> None:
++        """Once a second from the eviction thread: mark uses, save when due."""
++        with self._lock:
++            self._apply_notes()
++            wait = self._next_save - self._clock()  # a clock set back does not count
++            due = self._dirty and not 0 < wait <= self._save_every_s
++        if due:
++            self.save(pause_s=0.002)
++
++    def save(self, pause_s: float = 0.0) -> None:
++        """Write the order file.
++
++        Args:
++            pause_s: Rest between slices of 500 lines, so that a save beside
++                running requests never holds the interpreter for long.
++        """
++        if self._order_file is None:
++            return
++        part = self._order_file + ".part"
++        with self._save_lock:
++            try:
++                with self._lock:
++                    self._apply_notes()
++                    now = self._clock()
++                    self._dirty = False
++                    self._next_save = now + self._save_every_s
++                    rows = [
++                        (c.tier, c.used, c.depth, cid)
++                        for cid, c in self._chunks.items()
++                    ]
++                with open(part, "w", encoding="utf-8") as f:
++                    f.write(json.dumps({"meow_order": 1, "saved_at": now}) + "\n")
++                    for i in range(0, len(rows), 500):
++                        f.write(
++                            "".join(
++                                json.dumps([t, round(u, 3), d, h.hex(), salt, model])
++                                + "\n"
++                                for t, u, d, (h, salt, model) in rows[i : i + 500]
++                            )
++                        )
++                        if pause_s:
++                            time.sleep(pause_s)
++                    f.flush()
++                    os.fsync(f.fileno())
++                os.replace(part, self._order_file)
++                self._saved_at = now
++            except OSError as e:
++                self._dirty = True
++                logger.warning("E116: order file not saved: %s", e)
++
++    def _load(self) -> tuple[float, dict[ChunkId, tuple[int, float, int]]]:
++        """Read the order file; a missing or damaged one only loses the order."""
++        order: dict[ChunkId, tuple[int, float, int]] = {}
++        saved_at = 0.0
++        if self._order_file is None:
++            return saved_at, order
++        try:
++            with open(self._order_file, encoding="utf-8") as f:
++                head = json.loads(f.readline())
++                if head.get("meow_order") != 1:
++                    raise ValueError("unknown format")
++                saved_at = float(head["saved_at"])
++                for line in f:
++                    tier, used, depth, chunk_hash, salt, model = json.loads(line)
++                    order[(bytes.fromhex(chunk_hash), salt, model)] = (
++                        OWNER if tier == OWNER else OTHERS,
++                        float(used),
++                        int(depth),
++                    )
++        except FileNotFoundError:
++            logger.info("E116: no order file yet; files start in the order of mtime")
++        except Exception as e:  # whatever is in it, the server has to start
++            logger.warning("E116: order file read up to entry %d: %r", len(order), e)
++        return saved_at, order
++
++    def status(self) -> dict[str, Any]:
++        """For ``/status`` of the server."""
++        with self._lock:
++            self._apply_notes()
++            chunks = [0, 0]
++            for c in self._chunks.values():
++                chunks[c.tier] += 1
++            return {
++                "reserve_bytes": self._reserve,
++                "owner_bytes": self._bytes[OWNER],
++                "others_bytes": self._bytes[OTHERS],
++                "owner_chunks": chunks[OWNER],
++                "others_chunks": chunks[OTHERS],
++                "owner_uses": self._uses[OWNER],
++                "others_uses": self._uses[OTHERS],
++                "order_saved_at": self._saved_at,
++                "last_eviction": dict(self._last_eviction),
++            }
++
++
++class MeowTierListener(L2EvictionPolicy):
++    """Passes the sizes on, which the plain listener drops."""
++
++    def __init__(self, policy: MeowTierEvictionPolicy) -> None:
++        super().__init__(policy)
++        self._tier_policy = policy
++
++    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
++        # The adapter calls this between the write and the store's completion: a
++        # fault here must not cost the completion.
++        try:
++            self._tier_policy.on_keys_stored(keys, sizes)
++        except Exception:
++            logger.exception("E116: %d stored objects are not in the order", len(keys))
++
++    def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
++        # Called before the files go: a fault here must not keep them on the disk.
++        try:
++            self._tier_policy.on_keys_removed(keys)
++        except Exception:
++            logger.exception("E116: %d removed objects are still in the order", len(keys))
++
++    def meow_seed(self, found: list[tuple[ObjectKey, int, float]]) -> None:
++        """The files the adapter found at its start, with their mtime."""
++        self._tier_policy.seed(found)
+diff --git a/lmcache/v1/distributed/l2_adapters/nixl_store_dynamic_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/nixl_store_dynamic_l2_adapter.py
+index fc7f900..08eb83d 100644
+--- a/lmcache/v1/distributed/l2_adapters/nixl_store_dynamic_l2_adapter.py
++++ b/lmcache/v1/distributed/l2_adapters/nixl_store_dynamic_l2_adapter.py
+@@ -189,6 +189,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
+         #    present on every lookup and skips every later store of it).
+         self._meow_l2_sync = os.environ.get("LMCACHE_MEOW_L2_SYNC") == "1"
+         self._meow_rebuilt: list[tuple[ObjectKey, int]] = []
++        self._meow_mtimes: list[float] = []
+         if self._meow_l2_sync:
+             try:
+                 self._meow_rebuild_index_from_disk()
+@@ -299,16 +300,24 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
+                 self._total_bytes -= obj.size
+                 del self._memory_objects[key]
+                 to_delete.append((key, obj.size))
++        if not to_delete:
++            return
++        # E116: the notice before the files. A pass over thousands of files takes
++        # seconds. A key that is stored again meanwhile must be announced after it
++        # was given up, or the policy forgets it; and a file that cannot be removed
++        # must not leave the policy with keys that the index no longer has, which
++        # it would then pick in every later pass.
++        self._notify_keys_deleted([k for k, _ in to_delete], [s for _, s in to_delete])
+         # Filesystem I/O outside the lock to avoid blocking concurrent
+         # store/lookup/load operations.
+-        deleted_keys: list[ObjectKey] = []
+-        deleted_sizes: list[int] = []
+-        for key, size in to_delete:
+-            self.nixl_agent.dynamic_delete(key)
+-            deleted_keys.append(key)
+-            deleted_sizes.append(size)
+-        if deleted_keys:
+-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
++        for key, _ in to_delete:
++            with self._lock:
++                if key in self._memory_objects or key in self._inflight_stores:
++                    continue  # stored or found again: the file is in use
++            try:
++                self.nixl_agent.dynamic_delete(key)
++            except OSError as e:
++                logger.warning("File of %s cannot be removed, it stays: %r", key, e)
+ 
+     # ``get_usage`` is inherited from L2AdapterInterface; byte accounting
+     # is driven by ``_notify_keys_*`` through the base class now.
+@@ -384,6 +393,18 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
+         from disk at start, oldest file first, one key per call so every
+         eviction policy sees them in file-age order."""
+         super().register_listener(listener)
++        meow_seed = getattr(listener, "meow_seed", None)
++        if meow_seed is not None:
++            # E116: orders the files itself, from its order file and the mtimes.
++            meow_seed(
++                [
++                    (key, size, mtime)
++                    for (key, size), mtime in zip(
++                        self._meow_rebuilt, self._meow_mtimes, strict=True
++                    )
++                ]
++            )
++            return
+         if not self._meow_rebuilt:
+             return
+         try:
+@@ -419,7 +440,8 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
+         found.sort(key=lambda t: t[0])
+         rebuilt: list[tuple[ObjectKey, int]] = []
+         with self._lock:
+-            for _, key, size in found:
++            mtimes: list[float] = []
++            for mtime, key, size in found:
+                 if key in self._memory_objects:
+                     continue
+                 self._memory_objects[key] = NixlStoreObj(
+@@ -427,6 +449,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
+                 )
+                 self._total_bytes += size
+                 rebuilt.append((key, size))
++                mtimes.append(mtime)
+         by_salt: dict[str, int] = {}
+         total = 0
+         for key, size in rebuilt:
+@@ -439,6 +462,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
+                     self._bytes_by_cache_salt.get(salt, 0) + d
+                 )
+         self._meow_rebuilt = rebuilt
++        self._meow_mtimes = mtimes
+         logger.info(
+             "LMCACHE_MEOW_L2_SYNC: indexed %d files (%d bytes) from %s; "
+             "%d .bin names not parsed",
+diff --git a/lmcache/v1/distributed/storage_controllers/eviction_controller.py b/lmcache/v1/distributed/storage_controllers/eviction_controller.py
+index 1626103..4a2ca96 100644
+--- a/lmcache/v1/distributed/storage_controllers/eviction_controller.py
++++ b/lmcache/v1/distributed/storage_controllers/eviction_controller.py
+@@ -16,7 +16,7 @@ from lmcache.logging import init_logger
+ from lmcache.v1.distributed.api import ObjectKey
+ from lmcache.v1.distributed.config import EvictionConfig
+ from lmcache.v1.distributed.eviction import L1EvictionPolicy, L2EvictionPolicy
+-from lmcache.v1.distributed.eviction_policy import CreateEvictionPolicy
++from lmcache.v1.distributed.eviction_policy import CreateEvictionPolicy, meow_tier
+ from lmcache.v1.distributed.internal_api import (
+     EvictionAction,
+     EvictionDestination,
+@@ -270,8 +270,21 @@ class L2AdapterEvictionState:
+         self.adapter_id = adapter_id
+         self.adapter = adapter
+         self.eviction_config = eviction_config
+-        self.eviction_policy = CreateEvictionPolicy(eviction_config)
+-        self.listener = L2EvictionPolicy(self.eviction_policy)
++        # E116: with LMCACHE_MEOW_TIER=1 the global LRU of an adapter becomes the
++        # order by class of caller; its order file lies in the storage folder.
++        self.meow_tier: meow_tier.MeowTierEvictionPolicy | None = None
++        if meow_tier.ENABLED and eviction_config.eviction_policy == "LRU":
++            folder = getattr(getattr(adapter, "nixl_agent", None), "file_path", None)
++            self.meow_tier = meow_tier.MeowTierEvictionPolicy(
++                order_file=os.path.join(folder, meow_tier.ORDER_FILE)
++                if folder
++                else None
++            )
++            self.eviction_policy = self.meow_tier
++            self.listener = meow_tier.MeowTierListener(self.meow_tier)
++        else:
++            self.eviction_policy = CreateEvictionPolicy(eviction_config)
++            self.listener = L2EvictionPolicy(self.eviction_policy)
+         adapter.register_listener(self.listener)
+ 
+ 
+@@ -313,6 +326,17 @@ class L2EvictionController(StorageControllerInterface):
+     def stop(self):
+         self._stop_flag.set()
+         self._thread.join()
++        for state in self._adapter_states:
++            if state.meow_tier is not None:
++                state.meow_tier.save()
++
++    def meow_note_use(
++        self, model_name: str, cache_salt: str, chunk_hashes: list[bytes], tier: int
++    ) -> None:
++        """E116: a request used this chain of chunks (from the prompt's start)."""
++        for state in self._adapter_states:
++            if state.meow_tier is not None:
++                state.meow_tier.note_use(model_name, cache_salt, chunk_hashes, tier)
+ 
+     def add_adapter_state(self, state: L2AdapterEvictionState) -> None:
+         """Register a new adapter's eviction state at runtime."""
+@@ -354,6 +378,8 @@ class L2EvictionController(StorageControllerInterface):
+                     "num_cache_salt_buckets": len(usage.bytes_by_cache_salt),
+                 }
+             )
++            if state.meow_tier is not None:
++                adapter_statuses[-1]["meow_tier"] = state.meow_tier.status()
+         return {
+             "is_healthy": self._thread.is_alive(),
+             "thread_alive": self._thread.is_alive(),
+@@ -367,8 +393,23 @@ class L2EvictionController(StorageControllerInterface):
+             # cannot detach (and the caller close) an adapter while we are
+             # calling into it.
+             with self._states_lock:
+-                for state in self._adapter_states:
+-                    self._check_and_evict(state)
++                states = list(self._adapter_states)
++                for state in states:
++                    if state.meow_tier is None:
++                        self._check_and_evict(state)
++                        continue
++                    # E116: a fault here must not end the thread, or the store
++                    # fills up and takes nothing more.
++                    try:
++                        self._check_and_evict(state)
++                    except Exception:
++                        logger.exception("E116: eviction pass failed")
++            for state in states:
++                if state.meow_tier is not None:
++                    try:
++                        state.meow_tier.tick()
++                    except Exception:
++                        logger.exception("E116: marking uses failed")
+ 
+     def _check_and_evict(self, state: L2AdapterEvictionState):
+         if state.eviction_policy.support_isolation and self._quota_manager is not None:
+diff --git a/lmcache/v1/distributed/storage_manager.py b/lmcache/v1/distributed/storage_manager.py
+index b18d911..b139633 100644
+--- a/lmcache/v1/distributed/storage_manager.py
++++ b/lmcache/v1/distributed/storage_manager.py
+@@ -662,6 +662,21 @@ class StorageManager:
+             sliding_windows=tuple(row.sliding_window_size for row in spec.key_groups),
+         )
+ 
++    def meow_note_use(
++        self, model_name: str, cache_salt: str, chunk_hashes: list[bytes], tier: int
++    ) -> None:
++        """E116: tell the L2 eviction order that a request used this chain.
++
++        Args:
++            model_name: Model of the chunks.
++            cache_salt: Their salt.
++            chunk_hashes: Every chunk from the prompt's start, in order.
++            tier: Class of the caller (``meow_tier.tier_of``).
++        """
++        self._l2_eviction_controller.meow_note_use(
++            model_name, cache_salt, chunk_hashes, tier
++        )
++
+     def query_prefetch_status(self, handle: PrefetchHandle) -> PrefetchResult | None:
+         """
+         Query the status of the prefetch task.
+diff --git a/lmcache/v1/multiprocess/modules/lookup.py b/lmcache/v1/multiprocess/modules/lookup.py
+index 04a348a..fe21730 100644
+--- a/lmcache/v1/multiprocess/modules/lookup.py
++++ b/lmcache/v1/multiprocess/modules/lookup.py
+@@ -20,6 +20,7 @@ from lmcache.v1.distributed.api import (
+     ipc_key_to_object_keys,
+ )
+ from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
++from lmcache.v1.distributed.eviction_policy import meow_tier
+ from lmcache.v1.mp_observability.event import Event, EventType
+ from lmcache.v1.mp_observability.otel_init import register_gauge
+ from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+@@ -339,6 +340,8 @@ class LookupModule:
+                 cache_salt=key.cache_salt,
+             )
+         )
++        if meow_tier.ENABLED:
++            self._meow_note_use(key, chunk_hashes)
+ 
+     @request_handler(HandlerType.BLOCKING)
+     def query_prefetch_status(
+@@ -523,11 +526,27 @@ class LookupModule:
+         #  and will be deleted after finish_read_prefetched, when we touch all keys,
+         #  these keys has been deleted and will not be touched.
+         self._ctx.storage_manager.touch_l1_keys(obj_keys)
++        if meow_tier.ENABLED:
++            # The whole chain with the answer's chunks. It also covers a turn whose
++            # lookup the engine left out because its card held the prompt, if it
++            # stored something: a turn without lookup and store has no session.
++            self._meow_note_use(session.lookup_ipc_key, chunk_hashes)
+ 
+     # -----------------------------------------------------------------
+     # Internal helpers
+     # -----------------------------------------------------------------
+ 
++    def _meow_note_use(
++        self, key: IPCCacheServerKey, chunk_hashes: list[bytes]
++    ) -> None:
++        """E116: mark the chain as used by the request's class of caller."""
++        self._ctx.storage_manager.meow_note_use(
++            key.model_name,
++            key.cache_salt,
++            chunk_hashes,
++            meow_tier.tier_of(key.request_configs),
++        )
++
+     def _all_object_keys(
+         self,
+         key: IPCCacheServerKey,

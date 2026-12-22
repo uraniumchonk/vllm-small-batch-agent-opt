@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115m: the engine notices a server that came back, and waits
+ for none that is gone
+
+- A server that restarts within one PING timeout (10 s) was never missed by the engine's workers:
+  every PING was answered with True, nobody registered again, and every store and load was refused
+  until the engine was restarted. PING now answers an unknown worker with False once; the worker's
+  own recovery does the rest.
+- A preemption waited up to 300 s for each store in flight, also when the server was dead. The wait
+  has one deadline for all stores and ends when the heartbeat finds the server gone.
+- The connector's line per step for a preempted request that waits for room is at debug level.
+No switch.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E115m.
+---
+ .../integration/vllm/lmcache_mp_connector.py  |  3 +-
+ .../vllm/vllm_multi_process_adapter.py        |  1 +
+ lmcache/v1/multiprocess/engine_module.py      |  7 +++--
+ .../modules/engine_driven_transfer.py         |  6 +++-
+ .../modules/experimental/qstore.py            |  6 +++-
+ lmcache/v1/multiprocess/modules/kv_events.py  |  8 ++++--
+ .../modules/lmcache_driven_transfer.py        |  6 +++-
+ lmcache/v1/multiprocess/modules/management.py | 23 +++++++++++----
+ .../transfer_context/worker_transfer.py       | 28 ++++++++++++++-----
+ 9 files changed, 68 insertions(+), 20 deletions(-)
+
+diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
+index 314de42..333906a 100644
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -1555,7 +1555,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         need_to_load = max(0, ret - num_computed_tokens)
+ 
+         if request.status == RequestStatus.PREEMPTED:
+-            logger.info(
++            # Asked again in every step while the request waits for room.
++            logger.debug(
+                 "<resume-load> req=%s apc=%d lmcache=%d load=%d",
+                 request.request_id,
+                 num_computed_tokens,
+diff --git a/lmcache/integration/vllm/vllm_multi_process_adapter.py b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+index 605c328..90f0a33 100644
+--- a/lmcache/integration/vllm/vllm_multi_process_adapter.py
++++ b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+@@ -1733,6 +1733,7 @@ class LMCacheMPWorkerAdapter:
+             req_client=self.req_client,
+             mode=self._mp_transfer_mode,
+         )
++        transfer_ctx.server_is_healthy = self._health_event.is_set
+         layout_hints = self._layout_hints
+         self.transfer_ctx = transfer_ctx
+         try:
+diff --git a/lmcache/v1/multiprocess/engine_module.py b/lmcache/v1/multiprocess/engine_module.py
+index 54e8c64..86278d8 100644
+--- a/lmcache/v1/multiprocess/engine_module.py
++++ b/lmcache/v1/multiprocess/engine_module.py
+@@ -49,7 +49,7 @@ class InstanceLivenessTarget(Protocol):
+     touches a module's private state directly.
+     """
+ 
+-    def touch_instance(self, instance_id: int) -> None:
++    def touch_instance(self, instance_id: int) -> bool:
+         """Refresh the worker's last-seen time and mark it ping-proven.
+ 
+         A no-op if the instance is not tracked (already reaped or never
+@@ -57,8 +57,11 @@ class InstanceLivenessTarget(Protocol):
+ 
+         Args:
+             instance_id: The worker's opaque instance ID.
++
++        Returns:
++            Whether this target tracks the instance as registered.
+         """
+-        return
++        return False
+ 
+     def reap_stale_instances(
+         self, reap_timeout_s: float, registration_grace_s: float
+diff --git a/lmcache/v1/multiprocess/modules/engine_driven_transfer.py b/lmcache/v1/multiprocess/modules/engine_driven_transfer.py
+index 8438cf6..908f98d 100644
+--- a/lmcache/v1/multiprocess/modules/engine_driven_transfer.py
++++ b/lmcache/v1/multiprocess/modules/engine_driven_transfer.py
+@@ -123,13 +123,16 @@ class EngineDrivenTransferModule(InstanceLivenessTarget):
+             self._engine_driven_contexts.clear()
+             self._strategies.clear()
+ 
+-    def touch_instance(self, instance_id: int) -> None:
++    def touch_instance(self, instance_id: int) -> bool:
+         """Refresh the worker's last-seen time and mark it ping-proven.
+ 
+         A no-op if the instance is not tracked.
+ 
+         Args:
+             instance_id: The worker instance ID.
++
++        Returns:
++            Whether the instance is tracked.
+         """
+         now = time.monotonic()
+         with self._lock:
+@@ -137,6 +140,7 @@ class EngineDrivenTransferModule(InstanceLivenessTarget):
+             if entry is not None:
+                 entry.last_seen = now
+                 entry.has_liveness_signal = True
++            return entry is not None
+ 
+     def tracked_instance_count(self) -> int:
+         """Return the number of currently registered non-GPU instances."""
+diff --git a/lmcache/v1/multiprocess/modules/experimental/qstore.py b/lmcache/v1/multiprocess/modules/experimental/qstore.py
+index ebe3557..71f05a5 100644
+--- a/lmcache/v1/multiprocess/modules/experimental/qstore.py
++++ b/lmcache/v1/multiprocess/modules/experimental/qstore.py
+@@ -98,13 +98,16 @@ class QStoreModule(InstanceLivenessTarget):
+         with self._lock:
+             return dict(self._q_contexts)
+ 
+-    def touch_instance(self, instance_id: int) -> None:
++    def touch_instance(self, instance_id: int) -> bool:
+         """Refresh the worker's last-seen time and mark it ping-proven.
+ 
+         A no-op if the instance is not tracked.
+ 
+         Args:
+             instance_id: The worker instance ID.
++
++        Returns:
++            Whether the instance is tracked.
+         """
+         now = time.monotonic()
+         with self._lock:
+@@ -112,6 +115,7 @@ class QStoreModule(InstanceLivenessTarget):
+             if entry is not None:
+                 entry.last_seen = now
+                 entry.has_liveness_signal = True
++            return entry is not None
+ 
+     def tracked_instance_count(self) -> int:
+         """Return the number of currently registered instances."""
+diff --git a/lmcache/v1/multiprocess/modules/kv_events.py b/lmcache/v1/multiprocess/modules/kv_events.py
+index e8f432b..9647629 100644
+--- a/lmcache/v1/multiprocess/modules/kv_events.py
++++ b/lmcache/v1/multiprocess/modules/kv_events.py
+@@ -117,12 +117,16 @@ class KVEventModule(InstanceLivenessTarget):
+             for stream, _ in list(self._kv_event_streams.values()):
+                 stream.close()
+ 
+-    def touch_instance(self, instance_id: int) -> None:
+-        """Refresh an existing subscription's last-seen time on worker PING."""
++    def touch_instance(self, instance_id: int) -> bool:
++        """Refresh an existing subscription's last-seen time on worker PING.
++
++        Returns False: a subscription is no cache registration.
++        """
+         with self._kv_event_lock:
+             if instance_id in self._kv_event_streams:
+                 stream, _ = self._kv_event_streams[instance_id]
+                 self._kv_event_streams[instance_id] = (stream, time.monotonic())
++        return False
+ 
+     def reap_stale_instances(
+         self, reap_timeout_s: float, registration_grace_s: float
+diff --git a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+index e136ea0..4a43e53 100644
+--- a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
++++ b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+@@ -376,13 +376,16 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+         with self._lock:
+             return dict(self._cache_contexts)
+ 
+-    def touch_instance(self, instance_id: int) -> None:
++    def touch_instance(self, instance_id: int) -> bool:
+         """Refresh the worker's last-seen time and mark it ping-proven.
+ 
+         A no-op if the instance is not tracked.
+ 
+         Args:
+             instance_id: The worker instance ID.
++
++        Returns:
++            Whether the instance is tracked.
+         """
+         now = time.monotonic()
+         with self._lock:
+@@ -390,6 +393,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+             if entry is not None:
+                 entry.last_seen = now
+                 entry.has_liveness_signal = True
++            return entry is not None
+ 
+     def tracked_instance_count(self) -> int:
+         """Return the number of currently registered instances."""
+diff --git a/lmcache/v1/multiprocess/modules/management.py b/lmcache/v1/multiprocess/modules/management.py
+index cb18efd..0dbd2b6 100644
+--- a/lmcache/v1/multiprocess/modules/management.py
++++ b/lmcache/v1/multiprocess/modules/management.py
+@@ -58,6 +58,7 @@ class ManagementModule:
+         self._reap_timeout = worker_reap_timeout_seconds
+         self._reap_grace = worker_registration_grace_seconds
+         self._experimental_transfer = tuple(experimental_transfer)
++        self._told_unknown: set[int] = set()
+ 
+         # Periodic reaper, started only when reaping is enabled and there is
+         # something to scan. Scans every reap_timeout/4, so an instance is
+@@ -112,12 +113,24 @@ class ManagementModule:
+                 worker's last-seen time is refreshed on every liveness target.
+ 
+         Returns:
+-            Always True.
++            True, except once to a worker that is not registered. A server that
++            restarts within one ping timeout is never missed by its workers, so
++            they would go on unregistered and every store and retrieve would be
++            rejected; one False puts them on their recovery path.
+         """
+-        if instance_id is not None:
+-            for target in self._liveness_targets:
+-                target.touch_instance(instance_id)
+-        return True
++        if instance_id is None or not self._liveness_targets:
++            return True
++        if any([t.touch_instance(instance_id) for t in self._liveness_targets]):
++            self._told_unknown.discard(instance_id)
++            return True
++        if instance_id in self._told_unknown:
++            return True
++        self._told_unknown.add(instance_id)
++        logger.warning(
++            "Instance %d is not registered; answering its PING with False once",
++            instance_id,
++        )
++        return False
+ 
+     def _reap_cycle(self) -> ThreadRunSummary:
+         """Run one reaper scan: reap stale workers, drop mirrored state.
+diff --git a/lmcache/v1/multiprocess/transfer_context/worker_transfer.py b/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
+index 909643f..7846861 100644
+--- a/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
++++ b/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
+@@ -7,6 +7,7 @@ from collections.abc import Sequence
+ from typing import Any, Callable, Protocol, cast
+ import os
+ import threading
++import time
+ 
+ # Third Party
+ import torch
+@@ -213,6 +214,8 @@ class TransferContext(ABC):
+         """
+         self._instance_id = instance_id
+         self._req_client = req_client
++        # Set by the adapter: its view of the server, from the heartbeat.
++        self.server_is_healthy: Callable[[], bool] = lambda: True
+         self._registration_request_sent = False
+         self._closed = False
+         self._lifecycle_lock = threading.Lock()
+@@ -728,19 +731,30 @@ class LMCacheDrivenTransferContext(TransferContext):
+         and commit the wrong KV under the preempted request's keys.
+ 
+         A timeout is logged rather than raised, so a slow server degrades to a
+-        possibly stale store instead of a crashed engine.
++        possibly stale store instead of a crashed engine. The wait also ends when
++        the heartbeat finds the server gone: nobody answers these stores any more,
++        and the whole engine stands still meanwhile.
+         """
+         with self._inflight_lock:
+             pending = [f for f in self._inflight_stores if not self._store_settled(f)]
+             self._inflight_stores = []
++        deadline = time.monotonic() + self._mq_timeout
+         for future in pending:
+             try:
+-                if not future.wait(timeout=self._mq_timeout):
+-                    logger.warning(
+-                        "A store did not finish within %.1fs; its KV blocks may "
+-                        "be overwritten while the server is still reading them",
+-                        self._mq_timeout,
+-                    )
++                while not future.wait(timeout=min(0.2, self._mq_timeout)):
++                    if not self.server_is_healthy():
++                        logger.warning(
++                            "The server is gone; not waiting for %d stores in flight",
++                            len(pending),
++                        )
++                        return
++                    if time.monotonic() >= deadline:
++                        logger.warning(
++                            "Stores did not finish within %.1fs; their KV blocks may "
++                            "be overwritten while the server is still reading them",
++                            self._mq_timeout,
++                        )
++                        return
+             except Exception:
+                 logger.exception("Failed waiting for an in-flight store")
+ 

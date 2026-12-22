@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E120e: a wrong cache parameter of one caller does not end the
+ engine
+
+Two errors raised in the engine's scheduler, which ends the engine for everybody:
+- a text or list in lmcache.max_offload_tokens: left out now (upstream #7105, 997cb62a, without its
+  lmcache.hint.* part);
+- cached_token_stats asked for by a caller that leaves before its lookup: reported as zero (upstream
+  #6076, b8f62f71).
+No switch.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E120e.
+---
+ .../integration/vllm/lmcache_mp_connector.py  | 17 +++++++++++++---
+ .../integration/vllm/lmcache_mp_metadata.py   | 20 +++++++++++++++----
+ 2 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
+index 333906a..9b322b6 100644
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -1802,9 +1802,20 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             and return_params is not None
+             and "cached_token_stats" in params
+         ):
+-            request_tracker = self._get_request_tracker(request.request_id)
+-            num_vllm = request_tracker.num_vllm_hit_tokens
+-            num_lmcache = request_tracker.num_lmcache_hit_tokens
++            # None if the request was aborted before its first lookup.
++            request_tracker = self.request_trackers.get(request.request_id)
++            if request_tracker is None:
++                if request.status != RequestStatus.FINISHED_ABORTED:
++                    logger.warning(
++                        "No request tracker for finished request %s "
++                        "(status=%s); reporting zero cached_token_stats",
++                        request.request_id,
++                        request.status,
++                    )
++                num_vllm = num_lmcache = 0
++            else:
++                num_vllm = request_tracker.num_vllm_hit_tokens
++                num_lmcache = request_tracker.num_lmcache_hit_tokens
+             return_params["cached_token_stats"] = {
+                 "num_vllm_cached_tokens": num_vllm,
+                 "num_lmcache_cached_tokens": num_lmcache,
+diff --git a/lmcache/integration/vllm/lmcache_mp_metadata.py b/lmcache/integration/vllm/lmcache_mp_metadata.py
+index 8817a80..ce2824b 100644
+--- a/lmcache/integration/vllm/lmcache_mp_metadata.py
++++ b/lmcache/integration/vllm/lmcache_mp_metadata.py
+@@ -23,12 +23,15 @@ from lmcache.integration.vllm.utils import (
+     extract_request_configs_from_request,
+ )
+ from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
++from lmcache.logging import init_logger
+ from lmcache.v1.multiprocess.group_view import slice_block_ids_per_group
+ 
+ if TYPE_CHECKING:
+     # Third Party
+     from vllm.v1.request import Request
+ 
++logger = init_logger(__name__)
++
+ 
+ class LMCacheMPRequestState(enum.Enum):
+     """
+@@ -99,10 +102,19 @@ class LMCacheMPRequestTracker:
+     def __init__(self, request: "Request"):
+         self.request_id = request.request_id
+         self.cache_salt: str = request.cache_salt or ""
+-        self.request_configs = extract_request_configs_from_request(request)
+-        self.max_offload_tokens = (self.request_configs or {}).get(
+-            "lmcache.max_offload_tokens"
+-        )
++        request_configs = extract_request_configs_from_request(request)
++        self.max_offload_tokens = None
++        offload_limit_key = "lmcache.max_offload_tokens"
++        if request_configs is not None and offload_limit_key in request_configs:
++            limit = request_configs[offload_limit_key]
++            if type(limit) is int and limit >= 0:
++                self.max_offload_tokens = limit
++            else:
++                logger.warning(
++                    "Ignoring %s: expected a non-negative integer", offload_limit_key
++                )
++                del request_configs[offload_limit_key]
++        self.request_configs = request_configs
+         self.lookup_started_at = None
+         self.all_token_ids = request.all_token_ids
+         self.num_prompt_tokens = request.num_prompt_tokens

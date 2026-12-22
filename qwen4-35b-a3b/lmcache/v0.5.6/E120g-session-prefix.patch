@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E120g: a late store does not shrink the session's token
+ prefix
+
+With two ranks both send the stores of one request. An older store of one rank that arrived between
+two steps of the other's cut the session's token list back, the other rank's store failed, and the
+chunk stayed incomplete. Backport of upstream #7532 (a0f363f1). No switch.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E120g.
+---
+ lmcache/v1/multiprocess/session.py | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/lmcache/v1/multiprocess/session.py b/lmcache/v1/multiprocess/session.py
+index 7808ade..abd85b9 100644
+--- a/lmcache/v1/multiprocess/session.py
++++ b/lmcache/v1/multiprocess/session.py
+@@ -55,12 +55,20 @@ class Session:
+     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+ 
+     def set_tokens(self, full_token_ids: list[int]) -> None:
+-        """Update the token sequence (idempotent, replaces not extends).
++        """Update the token sequence without rolling back to an older prefix.
+ 
+         Args:
+             full_token_ids: Complete token sequence.
+         """
+         with self._lock:
++            # TP stores can arrive out of order. A late prefix must not
++            # shrink the session while another rank reads its parent hash.
++            # (upstream #7532)
++            if (
++                len(full_token_ids) < len(self.token_ids)
++                and self.token_ids[: len(full_token_ids)] == full_token_ids
++            ):
++                return
+             self.token_ids = full_token_ids
+ 
+     @overload

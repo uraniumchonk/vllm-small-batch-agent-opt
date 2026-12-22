@@ -1,0 +1,1086 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E117: what a worker has given up, the server leaves alone
+
+A server that stands still for longer than the PING waits and then goes on had its transfers in
+flight given up: the engine freed the blocks and other prompts wrote into them. The late STORE then
+filed another prompt's state under the old keys, and the late RETRIEVE wrote into blocks of another
+prompt. The worker keeps one number in shared memory (meow_fence.py): transfers sent up to that time
+are void. The server throws a void STORE away and looks again right before a RETRIEVE writes; the
+worker keeps the blocks of a void RETRIEVE until the server is back, its process is gone, or 120 s
+have passed.
+Also: no stream of the server waits for a step of the engine any more (after a kill in mid-step
+such a stream never ends, and the server hung with it), and a registration waits only for its own
+worker's transfers, 8 s at most.
+No switch. A worker or a server without the fence behaves as before.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E117.
+---
+ .../vllm/vllm_multi_process_adapter.py        | 160 ++++++----
+ lmcache/v1/distributed/storage_manager.py     |  22 ++
+ lmcache/v1/multiprocess/custom_types.py       |   4 +
+ lmcache/v1/multiprocess/meow_fence.py         | 202 ++++++++++++
+ .../modules/lmcache_driven_transfer.py        | 294 ++++++++++++++----
+ 5 files changed, 570 insertions(+), 112 deletions(-)
+ create mode 100644 lmcache/v1/multiprocess/meow_fence.py
+
+diff --git a/lmcache/integration/vllm/vllm_multi_process_adapter.py b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+index 90f0a33..cb1df90 100644
+--- a/lmcache/integration/vllm/vllm_multi_process_adapter.py
++++ b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+@@ -48,6 +48,7 @@ from lmcache.v1.multiprocess.group_view import (
+     EngineGroupInfo,
+     expand_engine_block_ids,
+ )
++from lmcache.v1.multiprocess.meow_fence import WorkerFence
+ from lmcache.v1.multiprocess.token_hasher import TokenHasher
+ from lmcache.v1.multiprocess.transfer_context import (
+     TransferContext,
+@@ -157,6 +158,10 @@ class ExtraConfigDefault(enum.Enum):
+ # Backward-compatible aliases for callers that still pass these as
+ # positional/keyword args.
+ DEFAULT_MQ_TIMEOUT: float = ExtraConfigDefault.mq_timeout.default
++# E117: longest wait for the answer to a registration after a loss. The server does not
++# answer one that failed, the heartbeat stands still meanwhile, and the worker runs
++# without the cache; the next PING asks again.
++_REREGISTER_TIMEOUT_S = 30.0
+ DEFAULT_HEARTBEAT_INTERVAL: float = ExtraConfigDefault.heartbeat_interval.default
+ 
+ _EXTRA_CONFIG_KEY_PREFIX = "lmcache.mp."
+@@ -552,6 +557,7 @@ class HeartbeatThread(PeriodicThread):
+             return True
+ 
+         self._recover_callback: Callable[[], bool] = noop
++        self._lost_callback: Callable[[], None] | None = None
+ 
+     def register_recover_callback(self, callback: Callable[[], bool]) -> None:
+         """Register a callback fired on the unhealthy->healthy transition.
+@@ -575,6 +581,17 @@ class HeartbeatThread(PeriodicThread):
+         """
+         self._recover_callback = callback
+ 
++    def register_lost_callback(self, callback: Callable[[], None]) -> None:
++        """E117: register a callback for the healthy->unhealthy transition.
++
++        It runs before the health event is cleared, so before anybody acts on the
++        loss. It must not raise.
++
++        Args:
++            callback: Zero-arg callable.
++        """
++        self._lost_callback = callback
++
+     def _execute(self) -> ThreadRunSummary:
+         """Run one heartbeat cycle: ping, recover callback, event update.
+ 
+@@ -612,6 +629,8 @@ class HeartbeatThread(PeriodicThread):
+                     "LMCache server is healthy again — resuming normal operation"
+                 )
+         else:
++            if was_healthy and self._lost_callback is not None:
++                self._lost_callback()
+             self._health_event.clear()
+             if was_healthy:
+                 logger.warning("LMCache server is unhealthy — entering degraded mode")
+@@ -1592,6 +1611,8 @@ class LMCacheMPWorkerAdapter:
+         # Health state (shared with heartbeat thread)
+         self._health_event = threading.Event()
+         self._health_event.set()
++        # E117: tells the server which transfers were given up.
++        self._fence = WorkerFence(self.instance_id)
+ 
+         # Heartbeat thread is created but NOT started yet.
+         # It will be lazily started on the first store or retrieve
+@@ -1713,6 +1734,7 @@ class LMCacheMPWorkerAdapter:
+     def _send_register_kv_caches_request(
+         self,
+         kv_caches: dict[str, torch.Tensor],
++        timeout: float | None = None,
+     ) -> None:
+         """Submit a REGISTER_KV_CACHE request and wait for the response.
+ 
+@@ -1721,11 +1743,14 @@ class LMCacheMPWorkerAdapter:
+ 
+         Args:
+             kv_caches: The KV cache dict to register.
++            timeout: Seconds to wait for the answer; None: mq_timeout.
+ 
+         Raises:
+             ConnectionError: if the server does not respond within
+-                mq_timeout.
++                the timeout.
+         """
++        if timeout is None:
++            timeout = self._mq_timeout
+         self.kv_caches = kv_caches
+         transfer_ctx = create_transfer_context(
+             kv_caches,
+@@ -1745,7 +1770,7 @@ class LMCacheMPWorkerAdapter:
+                 self.model_name,
+                 self.world_size,
+                 self.blocks_in_chunk,
+-                self._mq_timeout,
++                timeout,
+                 layout_hints=layout_hints,
+                 engine_group_infos=self.engine_group_infos,
+                 engine_type=EngineType.VLLM,
+@@ -1754,7 +1779,7 @@ class LMCacheMPWorkerAdapter:
+             raise ConnectionError(
+                 "LMCache server did not respond to "
+                 "register_kv_caches within "
+-                f"{self._mq_timeout}s. Is the server running?"
++                f"{timeout}s. Is the server running?"
+             ) from None
+ 
+     def _ensure_heartbeat_started(self) -> None:
+@@ -1779,6 +1804,7 @@ class LMCacheMPWorkerAdapter:
+                 instance_id=self.instance_id,
+             )
+             heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
++            heartbeat.register_lost_callback(self._fence.shut)
+             heartbeat.start()
+             self._heartbeat = heartbeat
+ 
+@@ -1805,6 +1831,7 @@ class LMCacheMPWorkerAdapter:
+             # Nothing was registered yet (server flapped before the
+             # very first register_kv_caches). Treat as success so the
+             # health event can be set.
++            self._fence.open()
+             return True
+ 
+         # Skip the rebuild if a shutdown already requested the heartbeat stop.
+@@ -1813,7 +1840,9 @@ class LMCacheMPWorkerAdapter:
+             return False
+ 
+         try:
+-            self._send_register_kv_caches_request(self.kv_caches)
++            self._send_register_kv_caches_request(
++                self.kv_caches, min(self._mq_timeout, _REREGISTER_TIMEOUT_S)
++            )
+         except ConnectionError:
+             logger.exception(
+                 "Failed to re-register KV caches after server recovery; "
+@@ -1836,6 +1865,7 @@ class LMCacheMPWorkerAdapter:
+                 )
+                 return False
+ 
++        self._fence.open()
+         return True
+ 
+     def create_recorded_event(self) -> _IpcEvent | None:
+@@ -1933,6 +1963,7 @@ class LMCacheMPWorkerAdapter:
+             event,
+             self.blocks_in_chunk,
+         )
++        future.sent_at = key.sent_at
+         if self._e084_fix and not self.lazy_offload:
+             self._e084_pending.setdefault(request_id, []).append((seq, future))
+             previous = self.store_futures.get(request_id)
+@@ -2012,6 +2043,7 @@ class LMCacheMPWorkerAdapter:
+             self.blocks_in_chunk,
+             skip_first_n_tokens=op.skip_first_n_tokens,
+         )
++        future.sent_at = key.sent_at
+         self.retrieve_futures[request_id] = (future, op.flat_block_ids)
+         if event is not None:
+             self.retrieve_events[request_id] = event
+@@ -2133,19 +2165,60 @@ class LMCacheMPWorkerAdapter:
+         self._returned_finished.update(ret_stores)
+         return ret_stores
+ 
++    def _gave_up(self, future: MessagingFuture) -> bool:
++        """E117: whether this transfer is void and unanswered: the server is away, or
++        it is back and does not answer what was sent before."""
++        if not self._fence.is_void(getattr(future, "sent_at", 0.0)):
++            return False
++        try:
++            return not future.query()
++        except Exception:  # its RPC failed: no answer comes either
++            return True
++
++    def _drain_given_up(self) -> tuple[set[str], set[str]]:
++        """E117: take the void transfers out of the books.
++
++        The blocks of a store can go at once: the server throws the copies away.
++        Those of a retrieve wait until the server can no longer write into them.
++
++        Returns:
++            The request ids of the stores and of the retrieves among them. The
++            blocks of the retrieves are flagged for the engine to compute again.
++        """
++        stores = {r for r, f in self.store_futures.items() if self._gave_up(f)}
++        for request_id in stores:
++            del self.store_futures[request_id]
++            self._e084_older.pop(request_id, None)
++            self.store_events.pop(request_id, None)
++            self._pending_store_kv_events.pop(request_id, None)
++        retrieves = {
++            r for r, (f, _) in self.retrieve_futures.items() if self._gave_up(f)
++        }
++        if retrieves and not self._fence.is_settled():
++            retrieves = set()
++        for request_id in retrieves:
++            _, block_ids = self.retrieve_futures.pop(request_id)
++            self.error_block_ids.update(block_ids)
++            self._failed_request_ids.add(request_id)
++            self.retrieve_events.pop(request_id, None)
++        if stores or retrieves:
++            logger.warning(
++                "E117: gave up %d stores and %d retrieves that the server never "
++                "answered",
++                len(stores),
++                len(retrieves),
++            )
++        return stores, retrieves
++
+     def _e084_poll_ops(self) -> None:
+         """E084: record per-op receipts for every completed store future."""
+-        if not self.is_healthy:
+-            # Stores dropped by the unhealthy drain: failure receipts.
+-            for request_id, pending in self._e084_pending.items():
+-                for seq, _future in pending:
+-                    self._e084_completed[f"{request_id}\0{seq}\0x"] = 1
+-            self._e084_pending.clear()
+-            return
+         for request_id in list(self._e084_pending):
+             left = []
+             for seq, future in self._e084_pending[request_id]:
+-                if future.query():
++                if self._gave_up(future):
++                    # Its outcome is unknown: a failure receipt.
++                    self._e084_completed[f"{request_id}\0{seq}\0x"] = 1
++                elif future.query():
+                     try:
+                         ok = bool(future.result(timeout=60))
+                     except Exception:  # noqa: BLE001
+@@ -2173,7 +2246,11 @@ class LMCacheMPWorkerAdapter:
+         older = self._e084_older.get(request_id)
+         if not older:
+             return True
+-        pending = [entry for entry in older if not entry[0].query()]
++        pending = [
++            entry
++            for entry in older
++            if not self._gave_up(entry[0]) and not entry[0].query()
++        ]
+         if pending:
+             self._e084_older[request_id] = pending
+             return False
+@@ -2215,46 +2292,9 @@ class LMCacheMPWorkerAdapter:
+             for request_id in finished_req_ids_from_engine:
+                 self._e084_seq.pop(request_id, None)
+ 
+-        # If unhealthy, drain all pending futures immediately
+-        if not self.is_healthy:
+-            finished_stores = set(self.store_futures.keys())
+-            finished_retrieves = set()
+-            for request_id, (
+-                _r_future,
+-                r_block_ids,
+-            ) in self.retrieve_futures.items():
+-                finished_retrieves.add(request_id)
+-                self.error_block_ids.update(r_block_ids)
+-                self._failed_request_ids.add(request_id)
+-            self.store_futures.clear()
+-            self._e084_older.clear()
+-            self.retrieve_futures.clear()
+-            self.store_events.clear()
+-            self.retrieve_events.clear()
+-            self._pending_store_kv_events.clear()
+-
+-            # Retrieves dropped at submit time still must be reported,
+-            # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
+-            # Swap-drain (not update-then-clear): a concurrent
+-            # submit_retrieve_request add lands in the old set (reported now)
+-            # or the fresh set (reported next call), never lost.
+-            dropped = self._dropped_retrieves
+-            self._dropped_retrieves = set()
+-            finished_retrieves.update(dropped)
+-
+-            ret_stores = self._process_finished_stores(
+-                finished_stores, finished_req_ids_from_engine
+-            )
+-            # A request may have a pending retrieve AND appear in
+-            # finished_req_ids_from_engine (it ran without loading KV after
+-            # the server died).  The scheduler processes finished_recving
+-            # first and deletes the request, so we must not also report it
+-            # in finished_sending.
+-            ret_stores -= finished_retrieves
+-            return ret_stores, finished_retrieves
+-
+-        finished_stores = set()
+-        finished_retrieves = set()
++        # E117: what was given up is over, whether the server is still away or back.
++        finished_stores, finished_retrieves = self._drain_given_up()
++        given_up = set(finished_retrieves)
+         for request_id, s_future in self.store_futures.items():
+             if not s_future.query():
+                 continue
+@@ -2300,19 +2340,23 @@ class LMCacheMPWorkerAdapter:
+             self.retrieve_events.pop(request_id, None)
+ 
+         # Retrieves dropped while unhealthy still must be reported,
+-        # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS. No
+-        # finished_sending dedup is needed (unlike the unhealthy branch): a
+-        # dropped retrieve's request is parked in WAITING_FOR_REMOTE_KVS until
+-        # this report, so it cannot also be engine-finished in the same call.
++        # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
+         # Swap-drain so a concurrent submit_retrieve_request add is never lost.
+         dropped = self._dropped_retrieves
+         self._dropped_retrieves = set()
+         finished_retrieves.update(dropped)
++        given_up |= dropped
+ 
+         # Update the internal states
+         ret_stores = self._process_finished_stores(
+             finished_stores, finished_req_ids_from_engine
+         )
++        # A request may have a given-up retrieve AND appear in
++        # finished_req_ids_from_engine (it was aborted, or it ran without
++        # loading KV after the server died). The scheduler processes
++        # finished_recving first and deletes the request, so it must not also be
++        # in finished_sending.
++        ret_stores -= given_up
+ 
+         # the invocation of `get_finished` means that
+         # these requests' KV caches are already fully stored.
+@@ -2639,6 +2683,7 @@ class LMCacheMPWorkerAdapter:
+ 
+         self.req_client.close()
+         self.request_telemetry.close()
++        self._fence.close()
+ 
+     # Helper functions
+     def _publish_store_kv_events(self, request_id: str) -> None:
+@@ -2829,6 +2874,7 @@ class LMCacheMPWorkerAdapter:
+         """
+         return IPCCacheServerKey(
+             num_kv_readers=self.parallel_strategy.num_kv_readers,
++            sent_at=time.monotonic(),
+             model_name=self.model_name,
+             world_size=self.world_size,
+             worker_id=self.worker_id,
+diff --git a/lmcache/v1/distributed/storage_manager.py b/lmcache/v1/distributed/storage_manager.py
+index b139633..66f84cc 100644
+--- a/lmcache/v1/distributed/storage_manager.py
++++ b/lmcache/v1/distributed/storage_manager.py
+@@ -436,6 +436,28 @@ class StorageManager:
+             groups.setdefault(owner, []).append(key)
+         return list(groups.items())
+ 
++    def discard_write_by_owner(self, completion: L1WriteCompletion) -> None:
++        """E117: throw captured reservations away; nobody ever sees the objects.
++
++        Args:
++            completion: Owner/key groups captured before scheduling completion.
++
++        The caller must wait for device writes, as for finish_write_by_owner.
++        """
++        for owner, keys in completion:
++            manager = self._l1_managers_by_id.get(owner)
++            if manager is not None:
++                manager.finish_write_and_delete(keys, tag=_L1_WRITE_TAG)
++        self._event_bus.publish(
++            Event(
++                event_type=EventType.SM_WRITE_FINISHED,
++                metadata={
++                    "succeeded_keys": [],
++                    "failed_keys": [key for _, keys in completion for key in keys],
++                },
++            )
++        )
++
+     def finish_write_by_owner(self, completion: L1WriteCompletion) -> None:
+         """Finish captured reservations without rerunning placement policy.
+ 
+diff --git a/lmcache/v1/multiprocess/custom_types.py b/lmcache/v1/multiprocess/custom_types.py
+index 992b64a..68de5a6 100644
+--- a/lmcache/v1/multiprocess/custom_types.py
++++ b/lmcache/v1/multiprocess/custom_types.py
+@@ -69,6 +69,10 @@ class IPCCacheServerKey:
+     # lookups reject it.
+     num_kv_readers: int = field(default=0, compare=False)
+ 
++    # E117: time.monotonic() when a worker sent this STORE or RETRIEVE. The server
++    # leaves it alone once the worker has given it up (see meow_fence). 0 = not said.
++    sent_at: float = field(default=0.0, compare=False)
++
+     # Duplicated from ObjectKey — cannot import ObjectKey here due to
+     # circular dependency (api.py imports IPCCacheServerKey).
+     _SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
+diff --git a/lmcache/v1/multiprocess/meow_fence.py b/lmcache/v1/multiprocess/meow_fence.py
+new file mode 100644
+index 0000000..9935e09
+--- /dev/null
++++ b/lmcache/v1/multiprocess/meow_fence.py
+@@ -0,0 +1,202 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E117: what a worker has given up, the server leaves alone.
++
++When a PING gets no answer the worker gives the server up: every transfer in
++flight counts as lost, the engine frees its blocks and other requests write into
++them. A server that only stood still (swapping, a stuck disk, SIGSTOP) then goes on
++where it was. A late STORE files another prompt's state under the old keys, where
++nothing ever finds it out, and a late RETRIEVE writes into blocks that belong to
++somebody else.
++
++So the worker keeps one number in shared memory: every transfer sent up to that
++time is void. It is infinite while the server is given up, and the time of the
++recovery afterwards. A STORE and a RETRIEVE carry the time they were sent
++(``IPCCacheServerKey.sent_at``).
++
++- STORE: the server looks at the number once more when the card has made the
++  copies, and throws them away when the STORE is void. Not void at that moment
++  means that the worker still held the blocks when they were read.
++- RETRIEVE: no check can call back a copy that is on its way to the card, so the
++  worker keeps the blocks until the server can no longer write: the server is back
++  (it answers the registration only when the card has done what it was given), or
++  its process is gone, or ``HOLD_S`` have passed.
++
++``time.monotonic()`` is CLOCK_MONOTONIC, the same clock in all processes of a
++machine. Handle-based transfers need one machine anyway.
++"""
++
++# Standard
++import ctypes
++import fcntl
++import glob
++import math
++import mmap
++import os
++import time
++
++# First Party
++from lmcache.logging import init_logger
++
++logger = init_logger(__name__)
++
++# Longest time that blocks wait for a server that neither answers nor dies.
++HOLD_S = 120.0
++# The card may still finish what a dead process gave it.
++QUIET_S = 2.0
++_PREFIX = "/dev/shm/lmcache-fence-"
++# Bytes of the file that a living process keeps locked (POSIX record locks: they end
++# with the process).
++_WORKER, _SERVER = 1024, 1025
++# The files of this process. It must not open them again: closing any descriptor of a
++# file ends all locks that the process has on it.
++_own: set[str] = set()
++
++
++def _lock(fd: int, byte: int) -> bool:
++    """Lock one byte of the file; False when another process holds it."""
++    try:
++        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, byte)
++        return True
++    except OSError:
++        return False
++
++
++class WorkerFence:
++    """The worker's side: it owns the number.
++
++    Args:
++        instance_id: The worker's instance ID, by which the server finds it.
++    """
++
++    def __init__(self, instance_id: int) -> None:
++        self._void = 0.0
++        self._lost_at = 0.0
++        self._gone_at = 0.0
++        self._path = _PREFIX + str(instance_id)
++        self._fd = -1
++        self._shared: ctypes.c_double | None = None
++        try:
++            self._remove_left_over()
++            self._fd = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
++            _own.add(self._path)
++            _lock(self._fd, _WORKER)
++            # Not ftruncate: with a full /dev/shm the first touch of a hole kills the
++            # process (SIGBUS), here or in the server.
++            os.posix_fallocate(self._fd, 0, mmap.PAGESIZE)
++            self._map = mmap.mmap(self._fd, mmap.PAGESIZE)
++            # An aligned double is written in one piece.
++            self._shared = ctypes.c_double.from_buffer(self._map)
++        except OSError as e:
++            logger.warning(
++                "E117: no shared memory for the fence (%s); a server that stands "
++                "still and goes on may use blocks that were given up",
++                e,
++            )
++
++    @staticmethod
++    def _remove_left_over() -> None:
++        """Remove the files of workers that no longer run."""
++        for path in glob.glob(_PREFIX + "*"):
++            if path in _own:
++                continue
++            try:
++                if time.time() - os.path.getmtime(path) < 60:
++                    continue  # its worker may not hold the lock yet
++                fd = os.open(path, os.O_RDWR)
++            except OSError:
++                continue
++            try:
++                if _lock(fd, _WORKER):
++                    os.unlink(path)
++            except OSError:
++                pass
++            finally:
++                os.close(fd)
++
++    def _set(self, until: float) -> None:
++        # The server first: once this process sees it, it frees blocks.
++        if self._shared is not None:
++            self._shared.value = until
++        self._void = until
++
++    def shut(self) -> None:
++        """The server is given up: everything sent so far is void."""
++        self._lost_at = time.monotonic()
++        self._gone_at = 0.0
++        self._set(math.inf)
++
++    def open(self) -> None:
++        """The server is back: void is what was sent before now."""
++        self._set(time.monotonic())
++
++    def is_void(self, sent_at: float) -> bool:
++        """Whether a transfer sent at that time was given up."""
++        return self._void > 0 and sent_at <= self._void
++
++    def is_settled(self) -> bool:
++        """Whether the server can no longer write for what is void."""
++        if self._void != math.inf or self._shared is None:
++            return True
++        now = time.monotonic()
++        if now - self._lost_at > HOLD_S:
++            return True
++        if not self._gone_at:
++            if not _lock(self._fd, _SERVER):
++                return False
++            fcntl.lockf(self._fd, fcntl.LOCK_UN, 1, _SERVER)
++            self._gone_at = now
++        return now - self._gone_at >= QUIET_S
++
++    def close(self) -> None:
++        if self._fd >= 0:
++            try:
++                os.unlink(self._path)
++            except OSError:
++                pass
++            os.close(self._fd)
++            self._fd = -1
++
++
++class ServerFence:
++    """The server's side: it reads the number of one worker.
++
++    Args:
++        instance_id: The worker's instance ID. A worker without a fence (an older
++            one) never makes a transfer void.
++    """
++
++    def __init__(self, instance_id: int) -> None:
++        self._shared: ctypes.c_double | None = None
++        try:
++            # Stays open: closing any descriptor of the file would drop the lock.
++            self._fd = os.open(_PREFIX + str(instance_id), os.O_RDWR)
++        except OSError:
++            return
++        try:
++            # A worker that asks whether the server lives holds the byte for a moment.
++            for _ in range(50):
++                if _lock(self._fd, _SERVER):
++                    break
++                time.sleep(0.001)
++            else:
++                logger.warning("E117: worker %d will take this server for dead", instance_id)
++            self._map = mmap.mmap(self._fd, mmap.PAGESIZE)
++            self._shared = ctypes.c_double.from_buffer(self._map)
++        except (OSError, ValueError) as e:
++            logger.warning("E117: fence of worker %d not readable: %s", instance_id, e)
++
++    def is_void(self, sent_at: float) -> bool:
++        """Whether the worker gave up what it sent at ``sent_at`` (0: not said)."""
++        return self._shared is not None and 0 < sent_at <= self._shared.value
++
++    @property
++    def is_shared(self) -> bool:
++        """Whether the worker has a fence that this process can read."""
++        return self._shared is not None
++
++    def worker_is_gone(self) -> bool:
++        """Whether the worker's process has ended; False when that is not known."""
++        if self._shared is None or not _lock(self._fd, _WORKER):
++            return False
++        fcntl.lockf(self._fd, fcntl.LOCK_UN, 1, _WORKER)
++        return True
+diff --git a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+index 4a43e53..14c5fcd 100644
+--- a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
++++ b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+@@ -2,7 +2,10 @@
+ """LMCache-driven KV cache transfer operations for the MPCacheServer."""
+ 
+ # Standard
++from collections import defaultdict
++from collections.abc import Callable
+ from dataclasses import dataclass
++from functools import wraps
+ from typing import Any, Sequence
+ import os
+ import threading
+@@ -31,6 +34,7 @@ from lmcache.v1.multiprocess.custom_types import (
+ from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+ from lmcache.v1.multiprocess.engine_module import InstanceLivenessTarget
+ from lmcache.v1.multiprocess.group_view import EngineGroupInfo
++from lmcache.v1.multiprocess.meow_fence import ServerFence
+ from lmcache.v1.multiprocess.modules.lookup import (
+     meow_skip_chunks,
+     resolve_prefetched_obj_keys,
+@@ -63,6 +67,11 @@ logger = init_logger(__name__)
+ # lock on those keys when they are still in L1. Unset: upstream behaviour.
+ _MEOW_RETRIEVE_RELOCK = os.environ.get("LMCACHE_MEOW_RETRIEVE_RELOCK") == "1"
+ 
++# E117: longest time that a registration waits for what its worker sent before. It waits
++# on the main loop, so it stays below the 10 s after which an unanswered PING makes the
++# other workers give the server up.
++_REGISTER_WAIT_S = 8.0
++
+ 
+ def get_layout_desc(
+     cache_context: BaseCacheContext,
+@@ -173,6 +182,18 @@ class ContextEntry:
+     event_backend: EventIPCBackend | None = None
+ 
+ 
++def _one_at_a_time(handler: Callable[..., Any]) -> Callable[..., Any]:
++    """E117: a worker's transfers hold its lock until the card has them, so that its
++    registration can wait for them."""
++
++    @wraps(handler)
++    def run(self: Any, key: Any, instance_id: int, *args: Any, **kwargs: Any) -> Any:
++        with self._transfer_locks[instance_id]:
++            return handler(self, key, instance_id, *args, **kwargs)
++
++    return run
++
++
+ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+     """Handles LMCache-driven KV cache transfer operations.
+ 
+@@ -192,6 +213,14 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+         # ops -- never across context creation, layout-registry calls, or
+         # empty_cache (leaf-lock invariant: no thread holds two locks).
+         self._lock = threading.Lock()
++        # E117: which transfers of a worker are void. Both outlive the entry: a
++        # copy may end after its worker was unregistered.
++        self._fences: dict[int, ServerFence] = {}
++        self._transfer_locks: defaultdict[int, threading.Lock] = defaultdict(
++            threading.Lock
++        )
++        # The completion event of each worker's newest transfer, with its backend.
++        self._last_transfers: dict[int, tuple[EventIPCBackend, object]] = {}
+ 
+         # Route finish_write / finish_read_prefetched through a C++ host
+         # callback so the driver thread doesn't acquire the GIL.
+@@ -206,6 +235,11 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+             self._ctx.storage_manager.finish_write_by_owner,
+             payload_type=L1WriteCompletion,
+         )
++        self._device_host_func_dispatcher.register(
++            "meow_finish_store",
++            self._finish_store,
++            payload_type=tuple[int, float, str, L1WriteCompletion],
++        )
+         self._device_host_func_dispatcher.register(
+             "finish_read_prefetched",
+             self._ctx.storage_manager.finish_read_prefetched,
+@@ -223,6 +257,112 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+         )
+         self._device_host_func_dispatcher.start()
+ 
++    def _is_void(self, instance_id: int, sent_at: float) -> bool:
++        """E117: whether the worker gave up a transfer that it sent at ``sent_at``."""
++        fence = self._fences.get(instance_id)
++        return fence is not None and fence.is_void(sent_at)
++
++    def _wait_for_transfers(self, instance_id: int) -> None:
++        """E117: return when nothing that this worker sent earlier can still write into
++        the card. It uses the blocks of its void RETRIEVEs again once it is registered.
++
++        Only its own transfers count, not the whole card: the stream of an engine that
++        was killed in the middle of a step waits for an event that never comes, and the
++        next engine's registration would hold the main loop for ever.
++
++        Raises:
++            TimeoutError: They are not over after ``_REGISTER_WAIT_S``. The request then
++                gets no answer, so the worker goes on without the server and asks again.
++        """
++        deadline = time.monotonic() + _REGISTER_WAIT_S
++        lock = self._transfer_locks[instance_id]
++        if lock.acquire(timeout=_REGISTER_WAIT_S):
++            # What starts after this is void and does nothing.
++            last = self._last_transfers.get(instance_id)
++            lock.release()
++            while last is not None and not last[0].query_event(last[1]):
++                if time.monotonic() > deadline:
++                    break
++                time.sleep(0.001)
++            else:
++                return
++        raise TimeoutError(
++            f"E117: transfers of instance {instance_id} are not over after "
++            f"{_REGISTER_WAIT_S:.0f} s; its registration is not answered"
++        )
++
++    def _may_touch_blocks(
++        self,
++        instance_id: int,
++        sent_at: float,
++        event_backend: EventIPCBackend,
++        producer_event: object,
++    ) -> bool:
++        """E117: wait until the step behind a transfer is over, in this thread and not
++        on the stream. Called right before the first copy.
++
++        The event of a process that is killed in the middle of a step is never
++        reached. A stream that waits for it stands still for good, and so does every
++        call that waits for the card: the reaper, which leaves the dead engine's KV
++        cache on the card, and the main loop when the next engine unregisters.
++
++        Returns:
++            False to leave the blocks alone: the worker gave the transfer up, or ended
++            before the step was over.
++        """
++        fence = self._fences.get(instance_id)
++        looked_at = time.monotonic()
++        while not self._is_void(instance_id, sent_at):
++            try:
++                if event_backend.query_event(producer_event):
++                    return True
++            except Exception as e:  # given up this moment: the worker freed the event
++                logger.warning("E117: event of a step not readable: %r", e)
++                return False
++            if fence is None or not fence.is_shared:
++                return True  # an older worker: the stream waits for it
++            if time.monotonic() - looked_at > 0.1:
++                looked_at = time.monotonic()
++                if fence.worker_is_gone():
++                    return bool(event_backend.query_event(producer_event))
++            time.sleep(0.0003)
++        return False
++
++    def _wait_on_stream(
++        self, entry: ContextEntry, instance_id: int, producer_event: object
++    ) -> None:
++        """Let the stream wait for a worker without a fence, as upstream does."""
++        fence = self._fences.get(instance_id)
++        if fence is not None and fence.is_shared:
++            return
++        cache_context = entry.cache_context
++        assert entry.event_backend is not None
++        entry.event_backend.wait_event(producer_event, cache_context.stream)
++        import_token = cache_context.hold_imported_event(producer_event)
++        submit_callback_to_stream(
++            cache_context.cupy_stream,
++            "release_imported_event",
++            (instance_id, import_token),
++        )
++
++    def _finish_store(self, payload: tuple[int, float, str, L1WriteCompletion]) -> None:
++        """E117: file the copies of a STORE, or throw them away when it is void.
++
++        Runs when the card has made the copies.
++
++        Args:
++            payload: Instance ID, ``sent_at``, request ID, and the reservations.
++        """
++        instance_id, sent_at, request_id, completion = payload
++        if self._is_void(instance_id, sent_at):
++            logger.warning(
++                "E117: STORE for request %s not filed: its worker gave it up",
++                request_id,
++            )
++            self._ctx.storage_manager.discard_write_by_owner(completion)
++            return
++        self._ctx.storage_manager.finish_write_by_owner(completion)
++
+     def _release_imported_event(self, payload: tuple[int, int]) -> None:
+         """Drop an imported worker event; the stream wait queued on it has run.
+ 
+@@ -545,7 +685,9 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+                     "Instance %d already registered; refreshing liveness",
+                     instance_id,
+                 )
+-                return
++        if existing is not None:
++            self._wait_for_transfers(instance_id)
++            return
+ 
+         # Build the context and layout descriptor outside the lock.
+         cache_context = create_cache_context(
+@@ -581,6 +723,8 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+             group_layout_descs=group_layout_descs,
+         )
+ 
++        if instance_id not in self._fences:
++            self._fences[instance_id] = ServerFence(instance_id)
+         with self._lock:
+             self._cache_contexts[instance_id] = ContextEntry(
+                 cache_context=cache_context,
+@@ -590,6 +734,8 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+                 has_liveness_signal=False,
+                 event_backend=event_backend,
+             )
++        # Its old entry may have been reaped while transfers were on their way.
++        self._wait_for_transfers(instance_id)
+ 
+         logger.info(
+             "Registered KV cache for GPU ID %d with %d layers",
+@@ -604,6 +750,15 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+         Args:
+             instance_id: The GPU instance ID (such as PID).
+         """
++        # E117: the STORE of its last step may still wait for that step, in a thread and
++        # not on the stream, where close() would see it. The worker lets go of its fence
++        # after the answer, and a STORE without a worker is dropped.
++        try:
++            self._wait_for_transfers(instance_id)
++        except TimeoutError:
++            logger.warning(
++                "E117: instance %d leaves before its transfers are over", instance_id
++            )
+         with self._lock:
+             popped = [
+                 e
+@@ -626,6 +781,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+         requires_client_affinity=True,
+     )
+     @_lmcache_nvtx_annotate
++    @_one_at_a_time
+     def store(
+         self,
+         key: IPCCacheServerKey,
+@@ -694,6 +850,12 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+                 instance_id,
+             )
+             return b"", False, []
++        if self._is_void(instance_id, key.sent_at):
++            logger.warning(
++                "E117: STORE for request %s left alone: its worker gave it up",
++                key.request_id,
++            )
++            return b"", False, []
+         cache_context = entry.cache_context
+         model_name = entry.model_name
+         event_backend = entry.event_backend
+@@ -770,13 +932,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+             producer_event = event_backend.import_event(
+                 event_ipc_handle, cache_context.device
+             )
+-            event_backend.wait_event(producer_event, cache_context.stream)
+-            import_token = cache_context.hold_imported_event(producer_event)
+-            submit_callback_to_stream(
+-                cache_context.cupy_stream,
+-                "release_imported_event",
+-                (instance_id, import_token),
+-            )
++            self._wait_on_stream(entry, instance_id, producer_event)
+ 
+             # CPU-synchronous sentinel: a GPU store is about to be enqueued.
+             # Must be published via publish() (not publish_on_stream) so the
+@@ -799,24 +955,13 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+                 self._publish_token_bindings(key, obj_keys_per_obj_group[0])
+ 
+             transfer_key = next_transfer_key(key.request_id)
+-            self._ctx.event_bus.publish_on_stream(
+-                cache_context.cupy_stream,
+-                Event(
+-                    event_type=EventType.MP_STORE_START,
+-                    session_id=key.request_id,
+-                    metadata={
+-                        "device": str(cache_context.device),
+-                        "engine_id": instance_id,
+-                        "model_name": model_name,
+-                        "transfer_key": transfer_key,
+-                    },
+-                ),
+-            )
+ 
+             reserved_dict: dict[ObjectKey, MemoryObj] = {}
+             all_dict: dict[ObjectKey, MemoryObj] = {}
+             total_bytes: int = 0
+             store_succeeded = False
++            copies: list[list[MemoryObj | None]] = []
++            completion: L1WriteCompletion = []
+             try:
+                 for obj_group_id in range(num_object_groups):
+                     obj_keys = obj_keys_per_obj_group[obj_group_id]
+@@ -841,41 +986,65 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+                     # Keys not in reserved_dict (all-null chunks skipped above, or
+                     # skipped by the storage manager) become None entries; the
+                     # helper skips them for D2H.
+-                    memory_objs: list[MemoryObj | None] = [
+-                        reserved_dict.get(obj_key) for obj_key in obj_keys
+-                    ]
++                    copies.append([reserved_dict.get(obj_key) for obj_key in obj_keys])
+ 
+-                    # NOTE: batch_size must stay 1 for store.
+-                    transfer_kv_per_object_group(
+-                        cache_context,
+-                        block_ids_per_group_gpu,
+-                        memory_objs,
+-                        object_group_id=obj_group_id,
+-                        batch_size=1,
+-                        skip_first_n_tokens=0,
+-                        direction=lmcache_native.TransferDirection.D2H,
+-                        transfer_key=transfer_key,
+-                        block_ids_host=gpu_block_ids,
++                if all_dict:
++                    completion = self._ctx.storage_manager.prepare_write_completion(
++                        all_dict
+                     )
+-
+-                completion = (
+-                    self._ctx.storage_manager.prepare_write_completion(all_dict)
+-                    if all_dict
+-                    else []
++                # Everything is ready before the step is over; the copies start then.
++                store_succeeded = self._may_touch_blocks(
++                    instance_id, key.sent_at, event_backend, producer_event
+                 )
+-                store_succeeded = True
++                # After the wait: the throughput is counted from here.
++                self._ctx.event_bus.publish_on_stream(
++                    cache_context.cupy_stream,
++                    Event(
++                        event_type=EventType.MP_STORE_START,
++                        session_id=key.request_id,
++                        metadata={
++                            "device": str(cache_context.device),
++                            "engine_id": instance_id,
++                            "model_name": model_name,
++                            "transfer_key": transfer_key,
++                        },
++                    ),
++                )
++                if store_succeeded:
++                    for obj_group_id, memory_objs in enumerate(copies):
++                        # NOTE: batch_size must stay 1 for store.
++                        transfer_kv_per_object_group(
++                            cache_context,
++                            block_ids_per_group_gpu,
++                            memory_objs,
++                            object_group_id=obj_group_id,
++                            batch_size=1,
++                            skip_first_n_tokens=0,
++                            direction=lmcache_native.TransferDirection.D2H,
++                            transfer_key=transfer_key,
++                            block_ids_host=gpu_block_ids,
++                        )
++                else:
++                    logger.warning(
++                        "E117: STORE for request %s ends here: its worker gave it up "
++                        "or ended",
++                        key.request_id,
++                    )
++                    self._ctx.storage_manager.discard_write_by_owner(completion)
+             except Exception:
++                store_succeeded = False
+                 logger.exception("Cannot store keys due to exception")
+             finally:
+                 event_backend.record_event(event, cache_context.stream)
++                self._last_transfers[instance_id] = (event_backend, event)
+                 # Fail closed: commit the reserved objects only when every chunk
+                 # copied successfully; otherwise the whole store is skipped.
+                 stored_count = len(all_dict) if store_succeeded else 0
+                 if stored_count:
+                     submit_callback_to_stream(
+                         cache_context.cupy_stream,
+-                        "finish_write_by_owner",
+-                        completion,
++                        "meow_finish_store",
++                        (instance_id, key.sent_at, key.request_id, completion),
+                     )
+                 else:
+                     total_bytes = 0
+@@ -922,6 +1091,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+         requires_client_affinity=True,
+     )
+     @_lmcache_nvtx_annotate
++    @_one_at_a_time
+     def retrieve(
+         self,
+         key: IPCCacheServerKey,
+@@ -956,14 +1126,20 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+         st = time.perf_counter()
+ 
+         entry = self.get_and_touch_context_entry(instance_id)
+-        if entry is None:
++        if entry is None or self._is_void(instance_id, key.sent_at):
+             # See store(): there is no completion event because no device work
+             # was submitted. The False result lets the caller recover or
+             # recompute without importing its own producer event.
+-            logger.warning(
+-                "Rejecting RETRIEVE for unregistered GPU instance ID %d",
+-                instance_id,
+-            )
++            if entry is None:
++                logger.warning(
++                    "Rejecting RETRIEVE for unregistered GPU instance ID %d",
++                    instance_id,
++                )
++            else:
++                logger.warning(
++                    "E117: RETRIEVE for request %s left alone: its worker gave it up",
++                    key.request_id,
++                )
+             try:
+                 self._release_failed_retrieve_locks(key, instance_id)
+             except Exception:
+@@ -1056,13 +1232,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+             producer_event = event_backend.import_event(
+                 event_ipc_handle, cache_context.device
+             )
+-            event_backend.wait_event(producer_event, cache_context.stream)
+-            import_token = cache_context.hold_imported_event(producer_event)
+-            submit_callback_to_stream(
+-                cache_context.cupy_stream,
+-                "release_imported_event",
+-                (instance_id, import_token),
+-            )
++            self._wait_on_stream(entry, instance_id, producer_event)
+ 
+             # Per object group, the prefetch only locked the in-window suffix
+             # (the last ``num_chunks_in_sw`` chunks; the whole prefix for full
+@@ -1128,6 +1298,19 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+                     total_bytes += sum(mo.get_size() for mo in window_objs)
+                     # None-pad the skipped prefix so block-id slicing is unchanged.
+                     memory_objs: list[MemoryObj | None] = [None] * skip + window_objs
++                    # This also looks at the fence again: this process may have stood
++                    # still since the first look, for longer than the worker keeps the
++                    # blocks.
++                    if not self._may_touch_blocks(
++                        instance_id, key.sent_at, event_backend, producer_event
++                    ):
++                        logger.warning(
++                            "E117: RETRIEVE for request %s ends here: its worker gave "
++                            "it up or ended",
++                            key.request_id,
++                        )
++                        retrieve_succeeded = False
++                        break
+                     transfer_kv_per_object_group(
+                         cache_context,
+                         block_ids_per_group_gpu,
+@@ -1145,6 +1328,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+                 retrieve_succeeded = False
+             finally:
+                 event_backend.record_event(event, cache_context.stream)
++                self._last_transfers[instance_id] = (event_backend, event)
+                 if retained_keys:
+                     submit_callback_to_stream(
+                         cache_context.cupy_stream,

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115l: a request with pictures copies its token ids as one
+ block
+
+torch.tensor() reads vLLM's array of ids one Python int at a time on the scheduler's thread. The
+array is copied as one block now. Same int64 values, no switch.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E115l.
+---
+ lmcache/integration/vllm/lmcache_mp_metadata.py | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/lmcache/integration/vllm/lmcache_mp_metadata.py b/lmcache/integration/vllm/lmcache_mp_metadata.py
+index d317289..8817a80 100644
+--- a/lmcache/integration/vllm/lmcache_mp_metadata.py
++++ b/lmcache/integration/vllm/lmcache_mp_metadata.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # Standard
++from array import array
++from collections.abc import Sequence
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Any, Literal
+ import enum
+@@ -11,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+     KVConnectorWorkerMetadata,
+ )
+ from vllm.v1.utils import ConstantList
++import numpy as np
+ import torch
+ 
+ # First Party
+@@ -42,6 +45,15 @@ class LMCacheMPRequestState(enum.Enum):
+     BYPASS_LMCACHE = enum.auto()
+ 
+ 
++def _ids_tensor(token_ids: Sequence[int]) -> torch.Tensor:
++    """``torch.tensor(token_ids)``. vLLM keeps the ids in an ``array``; torch reads
++    that one Python int at a time (15 ms for 80,000 ids), so copy it as one block."""
++    if isinstance(token_ids, array):
++        ids = np.frombuffer(token_ids, dtype=np.dtype(token_ids.typecode))
++        return torch.from_numpy(ids.astype(np.int64))
++    return torch.tensor(token_ids)
++
++
+ @dataclass
+ class LMCacheMPRequestTracker:
+     # NOTE: this class used vLLM data structures, should be part of
+@@ -106,7 +118,7 @@ class LMCacheMPRequestTracker:
+         self.mm_adjusted_prompt_ids = []
+         mm_hashes, mm_positions = extract_mm_features(request)
+         if mm_hashes and mm_positions:
+-            prompt_ids = torch.tensor(request.prompt_token_ids)
++            prompt_ids = _ids_tensor(request.prompt_token_ids)
+             apply_mm_hashes_to_token_ids(prompt_ids, mm_hashes, mm_positions)
+             self.mm_adjusted_prompt_ids = prompt_ids.tolist()
+ 
