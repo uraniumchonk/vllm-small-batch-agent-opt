@@ -78,7 +78,7 @@ LMCache has E014, E030, E033, E034 and E062 from the 27B set. E041, E078, E084 a
 
 ### An agent beside batch work (2026-12-22)
 
-One agent with 127K to 159K tokens of context comes back 1 to 28 s after each answer, beside seven batch conversations. 22 turns, one run per version on the two cards:
+One agent with 127K to 159K tokens of context comes back 1 to 28 s after each answer, beside seven batch conversations; the load is made from document text. 22 turns, one run per version on the two cards. The card tier keeps an agent's conversation on the cards for 15 s after its answer:
 
 |  | v2.5 | v2.6, card tier off | v2.6 |
 |---|---:|---:|---:|
@@ -87,7 +87,7 @@ One agent with 127K to 159K tokens of context comes back 1 to 28 s after each an
 | First token, worst | 1,524&nbsp;ms | **940&nbsp;ms** | 1,122&nbsp;ms |
 | Batch work, tok/s | **466** | 465 | 444 |
 
-Batch work pays 5% while an agent is busy, and it nearly stops while the agent writes. v2.4 against v2.3: the first token of 24 real turns went from 403 to **201 ms** in the median. All tables: [`results/README.md`](results/README.md#agents-beside-batch-work-v24-to-v26-2026-12-22).
+Batch work writes 5% less than on v2.5 while an agent is busy, and it nearly stops while the agent writes. v2.4 against v2.3: the first token of 24 real turns went from 403 to **201 ms** in the median. All tables: [`results/README.md`](results/README.md#agents-beside-batch-work-v24-to-v26-2026-12-22).
 
 ### v2.1 against v2 (2026-12-12, one session)
 
@@ -322,7 +322,7 @@ Batch work:
 - **How much is kept on the cards:** at most half of the KV pool, for 15 s after an answer. A batch request waits for these blocks 120 s at most.
 - **The tag** tells LMCache whose conversation it is (E116, E118). It has to be the number 0. Without a tag a conversation counts as batch work in the cache.
 - **Do not pass on what callers write.** Set both fields in one place and drop a caller's own `kv_transfer_params`; otherwise everybody can go first.
-- **Reserve:** `LMCACHE_MEOW_TIER_RESERVE_GB` has to fit well inside the size of your disk store. Ours is 1,000 GiB and starts to clean up at 80%. In a replay of a week of our requests more than 125 GB brought nothing.
+- **Reserve:** `LMCACHE_MEOW_TIER_RESERVE_GB` has to fit well inside the size of your disk store. Ours is 1,000 GiB and starts to clean up at 80%. In a replay of a week of our requests more than 125 GB saved no further turn.
 
 > **Production tree notes:**
 > - **Tree layout:** the 65 patches minus E091 (our venv already has the `libcudart.so` link) plus unpublished E079 code below and our fitted head-fix file (not published). The two switches of the 2026-12-08 LMCache change (`LMCACHE_MEOW_OFFER_PIN=1`, `LMCACHE_MEOW_HIT_OFFER=1`) are in this repo since 2026-12-23 as E093 and E101; E106h's `VLLM_MEOW_KV_B4_FREE=1` acts only with the first; in the v1/v2 window both versions used the same test LMCache pair.

@@ -11,7 +11,7 @@ Conventions on this page:
 - **Aggregate tok/s at 1/2/4/8:** sweep over the six bench prompts of the third-party repo named below (512 generated tokens each, temperature 0, thinking off). Level `n` runs `ceil(6/n)` rounds covering all six prompts. One run per level unless stated.
 - **Step at 1 request:** `1000 × (1 + accepted draft tokens per step) / per-stream decode tok/s`, from the 1-request level of the sweep (decode only; time to first token excluded).
 - **Repeat spread:** same-config repeats in one window differ by up to about ±5% per level; smaller differences are not treated as separated.
-- **Rig & unpublished code:** all runs are on one machine, one pair of RTX 3090 on PCIe (no NVLink), vLLM PR #71659 tree. Measured trees also held E059 (published 2026-12-06 as patch 27) and unpublished E079 research code (direction files with multiple candidate sets, activation capture, norm-preserving and rank-k rows); neither was switched on in any run here.
+- **Rig & unpublished code:** all runs are on one machine, one pair of RTX 3090 on PCIe (no NVLink), vLLM PR #71659 tree. Measured trees also held E059 (published 2026-12-06 as patch 27) and unpublished E079 research code (direction files with multiple candidate sets, activation capture, norm-preserving and rank-k rows); neither was switched on in the runs up to 2026-12-12. The runs of 2026-12-22 had the direction file of E059 loaded, as production has, and no request used it.
 
 ---
 
@@ -38,7 +38,10 @@ Everything in this section went straight to the engine on the two RTX 3090, with
 
 - **Agent:** priority 0 and tagged, 126,882 to 158,772 tokens, back 1 to 28 s after each answer, 22 turns that count.
 - **Batch:** seven conversations, prompts of 45K to 130K tokens, answers of 300 to 700.
+- **Both are made for the test:** text cut from documents, temperature 0, the length of each answer set beforehand. A chunk is 1,088 tokens.
 - **Each version:** one run of 200 s, 23:22 to 23:46, the same sizes and pauses, LMCache with 24 GB of memory and an empty disk store of 120 GB. The test engine's KV pool was 527,200 tokens. No request failed.
+- **The card tier** keeps an agent's conversation on the cards for 15 s after its answer. 19 of the 22 pauses were shorter. The other three turns had to be read back, and two of them were the slowest of v2.6, 761 and 1,122&nbsp;ms.
+- **An earlier round** on a disk store of 30 GB that was not empty had 792&nbsp;ms on v2.5 and 659&nbsp;ms on v2.6 with the card tier off, beside less batch work: 282 and 96 tok/s ([why](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md#two-ways-to-get-the-opposite-answer-from-a-test)).
 
 Beside longer batch answers (prompts of 60K to 165K tokens, answers of 600 to 2,000, the agent at 167K to 200K). v2.5 was not run on this load:
 
@@ -99,8 +102,9 @@ The same requests to the engine before (13:29) and after (14:50) the switch, med
 
 - 24 of 24 turns were faster, by 48% in the median. 8 conversations of 38K to 158K tokens, not published.
 - A test engine of v2.4 at 13:21, a few minutes before the v2.3 reading, had 233 ms, 24 of 24 faster.
+- The 16 turns after an answer are short and made for the test: prompts of 1.7K to 8.8K tokens, answers of 45 to 982. 15 of them were faster.
 
-Writing alone, tok/s per request, median. Short runs of real conversations, four rounds each. v2.3 and v2.4 were read on the live engine, v2.5 and v2.6 on test engines:
+Writing alone, tok/s per request, median. Four rounds each: prompts of 1,200 tokens cut from documents, answers of 500, temperature 0. v2.3 and v2.4 were read on the live engine, v2.5 and v2.6 on test engines:
 
 | Requests | v2.3 | v2.4 | v2.5 | v2.6 |
 |---:|---:|---:|---:|---:|
@@ -125,7 +129,7 @@ v2.4 to v2.6 take 3 drafts at 3 and 4 requests.
 
 ### What the disk cache drops (v2.5)
 
-A replay of 88,944 recorded requests, 2026-12-16 to 12-22, through the eviction rule. Simulated. A lost turn is one of an agent that reads 10,000 tokens or more again. The last two columns count all tokens read again:
+A replay of 88,944 recorded requests, 2026-12-14 to 12-22, through the eviction rule. Simulated. Counted from 12-16 on: 2,670 turns of agents and 73,897 batch requests. A lost turn is one of an agent that reads 10,000 tokens or more again. The last two columns count all tokens read again:
 
 | Rule | Lost turns | Agents, tokens | Batch, tokens |
 |---|---:|---:|---:|
@@ -137,11 +141,11 @@ A replay of 88,944 recorded requests, 2026-12-16 to 12-22, through the eviction 
 | **+ 150 GB, since v2.5** | **7** | 0.52&nbsp;M | 0.48&nbsp;M |
 | + 200 GB | 7 | 0.50&nbsp;M | 0.48&nbsp;M |
 
-The memory tier (v2.6, 8 GB for 30 minutes), in a replay of 92,124 requests of the same week: the agents read 146 GB from the disk instead of 313, batch work 3,710 instead of 3,463 (from our records).
+The memory tier (v2.6, 8 GB for 30 minutes), in a replay of 92,124 requests of the same days: the agents read 146 GB from the disk instead of 313, batch work 3,710 instead of 3,463 (from our records).
 
 ## v2.1 against v2 (2026-12-12, one session)
 
-v2.1 (production 2026-12-12 06:18 to 10:20, then v2.2: v2.1 plus two engine-exit fixes, patches 47–48; since 2026-12-13 00:28 v2.3: v2.2 plus patch 49, E106h; neither timed) is v2 plus patches 44–46 ([cards](../vllm/pr71659-23ead69/README.md#cards-v21-patches-4446-in-production-since-2026-12-12)):
+v2.1 (production 2026-12-12 06:18 to 10:20, then v2.2: v2.1 plus two engine-exit fixes, patches 47–48; from 2026-12-13 00:28 v2.3: v2.2 plus patch 49, E106h; neither timed) is v2 plus patches 44–46 ([cards](../vllm/pr71659-23ead69/README.md#cards-v21-patches-4446-in-production-since-2026-12-12)):
 
 - **Patches:** the E106 guard completed, E106c (sm_86 QSA tile table), the E106 head fix (a fitted correction folded into the draft lm_head; our fitted file is not published).
 - **Session:** both trees in one test session before the swap, with their production flags, KV pool 561,182 tokens; sampled replay of 81 of our agent requests (not published), at 1 request and then 4 at a time.
@@ -164,7 +168,7 @@ v2.1 (production 2026-12-12 06:18 to 10:20, then v2.2: v2.1 plus two engine-exit
 - **First v2 run:** 2026-12-11 06:05–07:54, rolled back to v1 after broken replies. The cause was the prefix cache, not v2's decoding or sampling:
   - The cached recurrent state (GDN and PLE state pages) is laid out by the draft count (3 in v1, 4 in v2). LMCache's object key does not carry that layout, and both builds read one store, so each build restored state the other had written.
   - In a test window a build restoring the other build's cached state gave broken first replies; on its own cache, none in 40.
-  - The store is now emptied at every switch between builds; v2 went live again on an empty store.
+  - The store is now emptied at every switch between builds whose stored state differs; v2 went live again on an empty store.
 - **Window:** 2026-12-11 06:15–06:45, both on the production model folder (Qwen's 2026-12-07 MTP weights), v1 first then v2, each a fresh engine with the same test LMCache server pair (emptied before each arm) and no unpublished code switched on. **One run per version.** Usual background load: 1-minute load about 8–18.
 
 ### Sampled replay of our own traffic
@@ -454,7 +458,7 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 | E117 | A cache server that hangs and comes back writes over other prompts | Fixed in v2.6 |
 | E118 | The same classes in the cache's memory | Adopted in v2.6 |
 | E119 | An agent's conversation stays on the cards for 15&nbsp;s | Adopted in v2.6 |
-| E120 | Repairs from upstream, and requests that ended the engine | Adopted in v2.6 |
+| E120 | Repairs from upstream, and requests that could end the engine | Adopted in v2.6 |
 | E122 | The card memory of an ended engine | Fixed in v2.6: free within seconds |
 
 <details>
@@ -487,7 +491,7 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 - **E106f**: engine at 512 MiB, utilization 0.92: failing case 10/10; E106f card *Outcome: Adopted (v2.2): the budget is halved instead*
 - **E106g**: engine: 0 exits, 4 preemptions per session; CPU: 0 guard errors; E106g card *Question: Resumed requests ended the engine on E083's inblock guard (4 exits in production, 12-12); Outcome: Adopted (v2.2): such a chunk takes one token, off the grid*
 - **E106h**: engine: 92-block prompt 210 → 118 blocks held; CPU: 100 PASS, 0 FAIL; E106h card *Question: With B4, a computed prompt held about twice its prompt's KV blocks (side blocks LMCache never stores); Outcome: Adopted (v2.3): side blocks only where LMCache stores, returned when stored*
-- **E115h**: a full prompt step 415 ms, 30 ms less; a step of 1,400 tokens 18 ms more *(from our records)*
+- **E115h**: a full prompt step 419 → 389&nbsp;ms; a step of 1,400 tokens 163 → 181&nbsp;ms *(medians of 18 and 6 steps, 2026-12-22)*
 - **E115k**: 8 of 8 places taken: 10.1 → 0.37&nbsp;s *(small test engine)*
 - **E117**: 59 of 59 late objects held another prompt's state → 0 *(small test engine, from our records; [field notes](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md#11f-qwen4-35b-a3b-v24-to-v26-agents-beside-batch-work-2026-12-22-to-2026-12-23))*
 - **E119**: first token beside seven batch conversations 665 → 359&nbsp;ms; batch work 465 → 444 tok/s
@@ -508,4 +512,4 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 - **v2.1 (2026-12-12):** no NLL or KL comparison either. E106c's tile table is not bit-identical to the default table (card: error against an fp32 reference the same); the head fix changes draft rows only.
 - **v2.2 (2026-12-12):** not timed (the two fixes act only where v2.1 ended the engine). E106g's multimodal path on a real engine (CPU only).
 - **v2.3 (2026-12-13):** not timed (no change of speed per request expected). E106h with mixed production traffic over days, image prompts on a GPU engine (CPU arms only), and a preemption of a request that has already written output on this build.
-- **v2.4 to v2.6 (2026-12-22, 12-23):** the temperature-0 sweep, `typev2` and the sampled replay were not run. More than one run per version of the agent beside batch work, two agents at once on the two cards, and v2.5 beside the longer batch answers were not measured either.
+- **v2.4 to v2.6 (2026-12-22, 12-23):** the temperature-0 sweep, `typev2` and the sampled replay were not run. More than one run per version of the agent beside batch work on an empty store, two agents at once on the two cards, and v2.5 beside the longer batch answers were not measured either. Upstream without our patches was not run beside batch work: those tables compare our own versions only.
