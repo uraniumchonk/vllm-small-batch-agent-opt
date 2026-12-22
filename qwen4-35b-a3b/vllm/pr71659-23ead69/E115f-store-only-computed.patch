@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115f: LMCache stores no chunk before it is computed
+
+Two ways to wrong KV under a right key, both closed in E083's lmcgate:
+- a request with prompt_logprobs may not read the cache, and the scheduler drops its hit, but
+  LMCache's connector went on counting the hit as computed. Such a request sends no lookup now;
+- a lookup found something, no block was free in that step, the server became unhealthy, and the
+  next poll answered 0: the connector kept the hit of the first poll. Each poll starts from 0 now.
+No switch of its own: active with lmcgate.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E115f.
+---
+ vllm/meow_lmcgate.py | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/meow_lmcgate.py b/vllm/meow_lmcgate.py
+index bbfdceb..8195421 100644
+--- a/vllm/meow_lmcgate.py
++++ b/vllm/meow_lmcgate.py
+@@ -118,7 +118,10 @@ def maybe_gate(base):
+                 and tracker.lookup_started_at is None
+                 and rid not in getattr(adapter, "_pending_lookups", {})
+                 and (
+-                    num_computed_tokens >= end
++                    # prompt_logprobs: the scheduler drops the hit, and one that counts as
++                    # loaded would have chunks stored before they are computed.
++                    request.skip_reading_external_kv
++                    or num_computed_tokens >= end
+                     or self._meow_new_end(request, num_computed_tokens, end, chunk)
+                 )
+             ):
+@@ -142,6 +145,10 @@ def maybe_gate(base):
+                 self._meow_gate_stats["ungated_after_gate"] += 1
+             if tracker.lookup_started_at is None:
+                 self._meow_gate_stats["looked_up"] += 1
++            if tracker.state == LMCacheMPRequestState.PREFETCHING:
++                # The base sets both for a hit only: one that an earlier poll found is gone
++                # when the server is.
++                tracker.num_stored_tokens = tracker.num_lmcache_hit_tokens = 0
+             result = super().get_num_new_matched_tokens(request, num_computed_tokens)
+             if self._meow_hbs and result[0] is not None and tracker.num_lmcache_hit_tokens > 0:
+                 # A lookup hit says these chunks are in LMCache (also after a vLLM restart,

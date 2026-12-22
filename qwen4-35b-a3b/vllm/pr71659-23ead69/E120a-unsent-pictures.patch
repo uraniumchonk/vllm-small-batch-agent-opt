@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E120a: a picture of a refused request is sent again by the
+ next one
+
+Rendering notes a picture in the sender cache as held by the engine. A request refused after that
+(too long, parameters, tool schema), or one whose client leaves while its picture is read, never
+brings it: the next request with the picture got HTTP 500 (MultiModalCacheMissError). One guard for
+all of them: vllm/renderers/meow_unsent.py. The same after /v1/messages/count_tokens, which renders
+pictures and sends none (upstream #71234, 2ade0107). No switch.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E120a.
+---
+ vllm/entrypoints/anthropic/serving.py         |   7 +-
+ vllm/entrypoints/generate/base/serving.py     |   7 +-
+ .../openai/chat_completion/serving.py         |  10 +-
+ vllm/multimodal/processing/processor.py       |  19 ++-
+ vllm/renderers/base.py                        |   5 +
+ vllm/renderers/meow_unsent.py                 | 111 ++++++++++++++++++
+ vllm/v1/engine/async_llm.py                   |   2 +
+ 7 files changed, 152 insertions(+), 9 deletions(-)
+ create mode 100644 vllm/renderers/meow_unsent.py
+
+diff --git a/vllm/entrypoints/anthropic/serving.py b/vllm/entrypoints/anthropic/serving.py
+index 2b5f788..a43836f 100644
+--- a/vllm/entrypoints/anthropic/serving.py
++++ b/vllm/entrypoints/anthropic/serving.py
+@@ -1357,6 +1357,7 @@ class AnthropicServingMessages(OpenAIServingChat):
+         result = await self.render_chat_request(
+             chat_req,
+             enforce_max_tokenize_tokens=True,
++            skip_mm_cache=True,
+         )
+ 
+         if isinstance(result, ErrorResponse):
+@@ -1384,6 +1385,8 @@ class AnthropicServingMessages(OpenAIServingChat):
+         request: ChatCompletionRequest,
+         tok_params: TokenizeParams | None = None,
+         enforce_max_tokenize_tokens: bool = False,
++        *,
++        skip_mm_cache: bool = False,
+     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
+         if enforce_max_tokenize_tokens:
+             try:
+@@ -1393,4 +1396,6 @@ class AnthropicServingMessages(OpenAIServingChat):
+                 )
+             except VLLMValidationError as e:
+                 return self.create_error_response(str(e))
+-        return await super().render_chat_request(request, tok_params=tok_params)
++        return await super().render_chat_request(
++            request, tok_params=tok_params, skip_mm_cache=skip_mm_cache
++        )
+diff --git a/vllm/entrypoints/generate/base/serving.py b/vllm/entrypoints/generate/base/serving.py
+index bee107f..05aff1a 100644
+--- a/vllm/entrypoints/generate/base/serving.py
++++ b/vllm/entrypoints/generate/base/serving.py
+@@ -27,6 +27,7 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
+ from vllm.exceptions import GenerationError, VLLMValidationError
+ from vllm.logger import init_logger
+ from vllm.logprobs import Logprob, PromptLogprobs
++from vllm.renderers import meow_unsent
+ from vllm.tokenizers import TokenizerLike
+ from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
+ from vllm.v1.metrics.stats import RequestStateStats
+@@ -276,7 +277,11 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
+     ) -> _T:
+         """Wrap a `create_*` coroutine so that, if it raises or returns an
+         ErrorResponse (i.e. the request never reached the engine), the KV
+-        connector is notified to free any pinned remote-prefill blocks."""
++        connector is notified to free any pinned remote-prefill blocks.
++        Its pictures are sent again next time (E120)."""
++        awaitable = meow_unsent.watch(
++            self.renderer, awaitable, lambda result: isinstance(result, ErrorResponse)
++        )
+         kv_transfer_params = self.has_kv_connector and request.kv_transfer_params
+         if not kv_transfer_params or not kv_transfer_params.get("do_remote_prefill"):
+             return await awaitable
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+index ddf60d4..a356bb4 100644
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -266,7 +266,11 @@ class OpenAIServingChat(GenerateBaseServing):
+         }
+ 
+     async def render_chat_request(
+-        self, request: ChatCompletionRequest, tok_params: TokenizeParams | None = None
++        self,
++        request: ChatCompletionRequest,
++        tok_params: TokenizeParams | None = None,
++        *,
++        skip_mm_cache: bool = False,
+     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
+         """Validate the model and preprocess a chat completion request.
+ 
+@@ -285,7 +289,9 @@ class OpenAIServingChat(GenerateBaseServing):
+ 
+         self._preflight(request.n or 1)
+ 
+-        return await self.online_renderer.render_chat(request, tok_params=tok_params)
++        return await self.online_renderer.render_chat(
++            request, skip_mm_cache=skip_mm_cache, tok_params=tok_params
++        )
+ 
+     async def create_chat_completion(
+         self,
+diff --git a/vllm/multimodal/processing/processor.py b/vllm/multimodal/processing/processor.py
+index ac7bcf1..b8b0c05 100644
+--- a/vllm/multimodal/processing/processor.py
++++ b/vllm/multimodal/processing/processor.py
+@@ -2126,11 +2126,20 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
+             )
+         mm_res = self._cached_apply_hf_processor(inputs, timing_ctx)
+ 
+-        with timing_ctx.record("apply_prompt_updates"):
+-            prompt_ids, mm_placeholders = self._maybe_apply_prompt_updates(
+-                mm_items=inputs.mm_data_items,
+-                mm_res=mm_res,
+-            )
++        try:
++            with timing_ctx.record("apply_prompt_updates"):
++                prompt_ids, mm_placeholders = self._maybe_apply_prompt_updates(
++                    mm_items=inputs.mm_data_items,
++                    mm_res=mm_res,
++                )
++        except Exception:
++            # The cache notes these items as sent; a refused prompt never sends
++            # them (E120, renderers/meow_unsent.py).
++            if inputs.cache is not None:
++                for mm_hashes in mm_res.hashes.values():
++                    for mm_hash in mm_hashes:
++                        inputs.cache.invalidate(mm_hash)
++            raise
+ 
+         mm_placeholder_ranges = {
+             modality: [item.to_range() for item in placeholders]
+diff --git a/vllm/renderers/base.py b/vllm/renderers/base.py
+index 91138c0..29e7201 100644
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -57,6 +57,7 @@ from vllm.utils.counter import AtomicCounter
+ from vllm.utils.torch_utils import set_default_torch_num_threads
+ from vllm.v1.metrics.stats import MultiModalCacheStats
+ 
++from . import meow_unsent
+ from .embed_utils import safe_load_prompt_embeds
+ from .inputs import (
+     DictPrompt,
+@@ -1038,6 +1039,7 @@ class BaseRenderer(ABC, Generic[_T]):
+         media_io_kwargs: Mapping[str, Mapping[str, object]] | None = None,
+         *,
+         skip_mm_cache: bool = False,
++        unsent: meow_unsent.UnsentItems | None = None,
+     ) -> "MultiModalInput":
+         self._drain_mm_cache_invalidations()
+         mm_processor = self.get_mm_processor()
+@@ -1068,6 +1070,8 @@ class BaseRenderer(ABC, Generic[_T]):
+         with set_default_torch_num_threads():
+             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
+ 
++        if unsent is not None and not skip_mm_cache:
++            unsent.note(meow_unsent.rendered_hashes(mm_inputs))
+         self.update_mm_cache_stats()
+ 
+         return mm_inputs
+@@ -1164,6 +1168,7 @@ class BaseRenderer(ABC, Generic[_T]):
+                 mm_uuids=prompt.get("multi_modal_uuids"),
+                 media_io_kwargs=prompt.get("media_io_kwargs"),
+                 skip_mm_cache=skip_mm_cache,
++                unsent=meow_unsent.current(),
+             )
+         else:
+             engine_input = tokens_input(prompt_token_ids)
+diff --git a/vllm/renderers/meow_unsent.py b/vllm/renderers/meow_unsent.py
+new file mode 100644
+index 0000000..b334798
+--- /dev/null
++++ b/vllm/renderers/meow_unsent.py
+@@ -0,0 +1,111 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Pictures that a request has rendered and the engine has not got (E120).
++
++Rendering notes every multimodal item in the sender cache as held by the engine,
++and the next request with the same item sends only its hash. A request that is
++refused afterwards, or whose client leaves meanwhile, never brings the item: the
++next request then failed with HTTP 500 (`MultiModalCacheMissError`).
++
++One `UnsentItems` is open while a server request is prepared. It takes the hashes
++that rendering notes; when the request ends before `AsyncLLM.add_request` is done,
++they leave the sender cache again and the next request sends its items. An item
++sent once more than needed costs its preprocessing, nothing else.
++"""
++
++import functools
++from collections.abc import Awaitable, Callable, Iterable, Mapping
++from contextvars import ContextVar
++from typing import TYPE_CHECKING, Any, TypeVar
++
++if TYPE_CHECKING:
++    from .base import BaseRenderer
++
++_T = TypeVar("_T")
++
++_open: ContextVar["UnsentItems | None"] = ContextVar("meow_unsent_items", default=None)
++
++
++class UnsentItems:
++    """The hashes one request has rendered; filled from the renderer's thread."""
++
++    def __init__(self, renderer: "BaseRenderer") -> None:
++        self._renderer = renderer
++        self._hashes: list[str] = []
++        self._refused = False
++
++    def note(self, mm_hashes: Iterable[str]) -> None:
++        self._hashes.extend(mm_hashes)
++        # The client left while this ran: nobody else looks at the list again.
++        if self._refused:
++            self.refuse()
++
++    def sent(self) -> None:
++        self._hashes.clear()
++
++    def refuse(self) -> None:
++        self._refused = True
++        self._renderer.queue_mm_cache_invalidations(list(self._hashes))
++
++
++def current() -> UnsentItems | None:
++    return _open.get()
++
++
++async def watch(
++    renderer: "BaseRenderer",
++    awaitable: Awaitable[_T],
++    is_refusal: Callable[[_T], bool],
++) -> _T:
++    """Await a server request; a refused one gives its items back."""
++    items = UnsentItems(renderer)
++    token = _open.set(items)
++    refused = True
++    try:
++        result = await awaitable
++        refused = is_refusal(result)
++        return result
++    finally:
++        _open.reset(token)
++        if refused:
++            items.refuse()
++
++
++def rendered_hashes(engine_input: object) -> list[str]:
++    """The hashes of a rendered prompt that the sender cache knows."""
++    if not isinstance(engine_input, Mapping):
++        return []
++    hashes: list[str] = []
++    for part in (
++        engine_input,
++        engine_input.get("encoder_prompt"),
++        engine_input.get("decoder_prompt"),
++    ):
++        if (
++            isinstance(part, Mapping)
++            and part.get("type") == "multimodal"
++            and not part.get("skip_mm_cache")
++        ):
++            for of_modality in part["mm_hashes"].values():
++                hashes.extend(h for h in of_modality if isinstance(h, str))
++    return hashes
++
++
++def resend_if_refused(add_request: Callable[..., Awaitable[_T]]):
++    """For `AsyncLLM.add_request`: what it does not send is not noted as sent.
++
++    A streamed answer starts here only after the handler has returned.
++    """
++
++    @functools.wraps(add_request)
++    async def wrapper(self, request_id: str, prompt: Any, *args: Any, **kwargs: Any):
++        try:
++            result = await add_request(self, request_id, prompt, *args, **kwargs)
++        except BaseException:
++            self.renderer.queue_mm_cache_invalidations(rendered_hashes(prompt))
++            raise
++        if (items := current()) is not None:
++            items.sent()
++        return result
++
++    return wrapper
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index eac7848..9b5e678 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -47,6 +47,7 @@ from vllm.pooling_params import PoolingParams
+ from vllm.profiler.wrapper import TorchProfilerWrapper, create_frontend_profiler
+ from vllm.renderers import renderer_from_config
+ from vllm.renderers.inputs.preprocess import extract_prompt_components
++from vllm.renderers.meow_unsent import resend_if_refused
+ from vllm.sampling_params import RequestOutputKind, SamplingParams
+ from vllm.tasks import SupportedTask
+ from vllm.tokenizers import TokenizerLike
+@@ -426,6 +427,7 @@ class AsyncLLM(EngineClient):
+ 
+         return self._supported_tasks
+ 
++    @resend_if_refused
+     async def add_request(
+         self,
+         request_id: str,

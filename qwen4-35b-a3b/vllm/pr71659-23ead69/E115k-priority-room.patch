@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115k: a request gets the room of one with a lower priority
+
+VLLM_MEOW_ROOM=1 (unset = off; needs --scheduling-policy priority): when a request finds no
+blocks or no place, the latest running request with a higher priority number is preempted at the
+start of the next step, one a step, and goes on from the cache later. A place is kept for the one
+that waits while its lookup or its load is under way. A running request without room no longer has
+others taken out of the step that is being chosen: their new blocks would stay in the prefix cache
+without ever being computed. With the priority policy a request whose load failed keeps no
+reservation (this part has no switch).
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E115k.
+---
+ vllm/v1/core/sched/scheduler.py | 121 +++++++++++++++++++++++++++++++-
+ 1 file changed, 118 insertions(+), 3 deletions(-)
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index f62266d..6a38ca7 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -492,6 +492,16 @@ class Scheduler(SchedulerInterface):
+             self.block_size,
+             self.max_num_scheduled_tokens,
+         )
++        # E115k (VLLM_MEOW_ROOM=1, default 0 = off): a request that finds no room to
++        # start gets that of a running one with a lower priority
++        self._meow_room = os.environ.get("VLLM_MEOW_ROOM", "0") == "1"
++        self._meow_room_for: Request | None = None  # it found none in the last step
++        self._meow_room_running = 0  # how many ran then
++        self._meow_room_fence = 0  # room on its way is back when this step has ended
++        if self._meow_room:
++            if self.policy != SchedulingPolicy.PRIORITY:
++                raise ValueError("VLLM_MEOW_ROOM=1 needs --scheduling-policy priority")
++            logger.info("E115k a request gets the room of one with a lower priority")
+ 
+         # Create the KV cache manager.
+         if hash_block_size is None:
+@@ -1121,6 +1131,8 @@ class Scheduler(SchedulerInterface):
+         scheduled_timestamp = time.monotonic()
+ 
+         self.kv_cache_manager.new_step_starts()
++        if self._meow_room_for is not None:
++            preempted_reqs += self._meow_make_room(scheduled_timestamp)
+ 
+         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
+         # all prefill compute unless saturated.
+@@ -1318,6 +1330,14 @@ class Scheduler(SchedulerInterface):
+                         break
+ 
+                     # The request cannot be scheduled.
++                    if self._meow_room:
++                        # Before the next step is chosen. The one with the lowest
++                        # priority may be in this step already, and its new blocks have
++                        # their names in the prefix cache: taken out of the step, it
++                        # would leave blocks there that nobody ever computed.
++                        self._meow_ask_for_room(request)
++                        break
++
+                     # Preempt the lowest-priority request.
+                     if self.policy == SchedulingPolicy.PRIORITY:
+                         preempted_req = max(
+@@ -1385,6 +1405,10 @@ class Scheduler(SchedulerInterface):
+                         break
+ 
+             if new_blocks is None:
++                if self._meow_room:
++                    # The others may still fit.
++                    req_index += 1
++                    continue
+                 if (
+                     self.policy == SchedulingPolicy.PRIORITY
+                     and request.status == RequestStatus.PREEMPTED
+@@ -1457,7 +1481,11 @@ class Scheduler(SchedulerInterface):
+             assert len(scheduled_loras) <= self.lora_config.max_loras
+ 
+         # Next, schedule the WAITING requests.
+-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
++        if (
++            not preempted_reqs
++            and self._meow_room_for is None  # a running one has no room
++            and self._pause_state != PauseState.PAUSED_ALL
++        ):
+             if self.cache_aware_window and not defer_prefills:
+                 self._reorder_waiting_by_cached_prefix()
+ 
+@@ -1508,6 +1536,8 @@ class Scheduler(SchedulerInterface):
+                     # only, which take neither until their KV has arrived.
+                     request_queue = self.async_kv_waiting
+                 else:
++                    if self._meow_room and num_running >= self.max_num_active_reqs:
++                        self._meow_ask_for_room(None)
+                     break
+                 if not request_queue or (
+                     not loads_only and input_budget <= draft_slots
+@@ -1517,7 +1547,9 @@ class Scheduler(SchedulerInterface):
+                 request = request_queue.peek_request()
+                 request_id = request.request_id
+ 
+-                if aside.sits_out(request, is_prompt=True):
++                if aside.sits_out(request, is_prompt=True) or (
++                    self._meow_room and self._meow_places_are_kept(request, num_running)
++                ):
+                     skip_request(request_queue)
+                     continue
+ 
+@@ -1945,6 +1977,8 @@ class Scheduler(SchedulerInterface):
+                     # manager
+                     if request.has_encoder_inputs:
+                         self.encoder_cache_manager.free(request)
++                    if self._meow_room:
++                        self._meow_ask_for_room(request)
+                     break
+ 
+                 # KVTransfer: the connector uses this info to determine
+@@ -2340,6 +2374,79 @@ class Scheduler(SchedulerInterface):
+         self.waiting.prepend_request(request)
+         self.reset_preempted_req_ids.add(request.request_id)
+ 
++    def _meow_ask_for_room(self, request: Request | None) -> None:
++        """E115k: `request` finds no room in the pool; None: the next one that waits
++        finds no place."""
++        if request is None:
++            queues = (self.kv_holding_waiting, self.waiting, self.async_kv_waiting)
++            request = min((q.peek_request() for q in queues if q), default=None)
++        if request is not None and (
++            self._meow_room_for is None or request < self._meow_room_for
++        ):
++            self._meow_room_for = request
++            self._meow_room_running = len(self.running)
++
++    def _meow_places_are_kept(self, request: Request, num_running: int) -> bool:
++        """E115k: every place left is for one with a higher priority that waits, also
++        if it cannot start yet: the one that gave up its place would take it back.
++        Not from one that holds blocks: only one that runs can give those up."""
++        if self._holds_kv_blocks(request):
++            return False
++        waiting = self.deferred_waiting.union(
++            self.waiting, self.kv_holding_waiting, self.async_kv_waiting
++        )
++        first = sum(r.priority < request.priority for r in waiting)
++        return num_running + first >= self.max_num_active_reqs
++
++    def _meow_make_room(self, timestamp: float) -> list[Request]:
++        """E115k: the last step had no room for a request. The latest of the running
++        ones with a lower priority gives up its own: it goes back to the queue, and
++        later starts again from the cache. If the request without room runs itself, the
++        latest of the lowest priority does, whoever that is.
++
++        One a step, and not while room is on its way already. Nobody is admitted in a
++        step that preempts, so the one that waits tries again in the next.
++        """
++        request, self._meow_room_for = self._meow_room_for, None
++        assert request is not None
++        someone_left = len(self.running) < self._meow_room_running
++        if someone_left:
++            self._meow_room_fence = self.sched_step_seq
++        if (
++            someone_left
++            or request.is_finished()
++            or self.processed_step_seq < self._meow_room_fence
++            or any(self._needs_no_more_steps(r) for r in self.running)
++        ):
++            return []
++        victim = max(
++            self.running, key=lambda r: (r.priority, r.arrival_time), default=None
++        )
++        runs = request.status == RequestStatus.RUNNING
++        if victim is None or not (runs or victim.priority > request.priority):
++            return []
++        if not self._request_blocks_can_be_freed(victim):
++            self._meow_room_fence = self.sched_step_seq
++        logger.info(
++            "E115k %s (priority %d, %d tokens) gives its room to "
++            "%s (priority %d, %d tokens)",
++            victim.request_id,
++            victim.priority,
++            victim.num_tokens,
++            request.request_id,
++            request.priority,
++            request.num_tokens,
++        )
++        self.running.remove(victim)
++        self._preempt_request(
++            victim, timestamp, drop_stale_output=self.requires_kv_delivery
++        )
++        if self.collect_stats and not runs:
++            # The count of preemptions tells whoever admits requests that he let in too
++            # many. This one is meant.
++            self._num_preempted_reqs -= 1
++        return [victim]
++
+     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+         # Advance the number of computed tokens for the request AFTER
+         # the request is scheduled.
+@@ -4315,7 +4422,15 @@ class Scheduler(SchedulerInterface):
+                 return False
+             # Promote request to waiting or preempted.
+             self._update_waiting_for_remote_kv(request)
+-            self._reserve_parked(request)
++            if (
++                self.policy == SchedulingPolicy.PRIORITY
++                and not request.num_computed_tokens
++            ):
++                # Its load failed and it holds no blocks. One before it in the queue
++                # that needs a load, too, would wait for its reservation forever.
++                self._unreserve_parked(request)
++            else:
++                self._reserve_parked(request)
+             if request.num_preemptions:
+                 request.status = RequestStatus.PREEMPTED
+             else:

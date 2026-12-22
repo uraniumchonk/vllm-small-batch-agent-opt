@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115j: batch work stands aside for an answer that somebody
+ waits for
+
+VLLM_MEOW_ASIDE=<s> (0 or unset = off): requests with a priority above 0 are batch work. While
+another request can run they are in a step only for the share s of the time and not in its first
+second, and their prompts are read one block a step. A shared step of answers has one number of
+drafts, so that it runs as one graph. Batch work goes on beside the others when one of them has
+waited to start for more than a second while the steps had tokens left: batch work may hold what
+that one needs.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E115j.
+---
+ vllm/v1/core/sched/meow_aside.py | 162 +++++++++++++++++++++++++++++++
+ vllm/v1/core/sched/scheduler.py  |  36 ++++++-
+ 2 files changed, 197 insertions(+), 1 deletion(-)
+ create mode 100644 vllm/v1/core/sched/meow_aside.py
+
+diff --git a/vllm/v1/core/sched/meow_aside.py b/vllm/v1/core/sched/meow_aside.py
+new file mode 100644
+index 0000000..bd9e24a
+--- /dev/null
++++ b/vllm/v1/core/sched/meow_aside.py
+@@ -0,0 +1,162 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""E115j (VLLM_MEOW_ASIDE=s, 0 = off): batch work stands aside for an answer that
++somebody waits for.
++
++Every request of a step waits for the whole step, and the more requests it has, the
++fewer tokens are drafted for each: beside a few others an answer is written at half
++the speed it has alone. Requests with a priority above 0 are batch work, the others
++go first. While one of those can run,
++- batch work is in a step only now and then, for the share s of the time: a shared
++  step that took t ms (1 s at most) is followed by (1/s - 1) * t ms without it;
++- the first second after it came has none, if no other of them was here before it.
++While one of them is here, a prompt of batch work is read one block a step at most, so
++that nobody waits long for the end of a step; and in that first second not at all, also
++when nobody else can run in it: the one that came is about to have its cached start.
++
++The one that goes first can be held up by what batch work holds, as room for its next
++picture. So after a step without batch work in which nobody could run, the next step
++has no such limits, and batch work goes on beside others while one of them has waited
++to start for more than a second, although the steps had tokens left: who waits for the
++tokens of a step waits for the prompts before it, and batch work would make it longer.
++
++Requests that sat out a step have drafts from an earlier one, so their number can
++differ within a step. All get the smallest number then: a decode step runs as one
++graph only when its requests have the same number of tokens.
++"""
++
++import sys
++import time
++from collections.abc import Callable, Iterable
++from typing import TYPE_CHECKING
++
++from vllm.logger import init_logger
++from vllm.meow_tune import tuned
++
++if TYPE_CHECKING:
++    from vllm.v1.core.sched.output import SchedulerOutput
++    from vllm.v1.request import Request
++
++logger = init_logger(__name__)
++
++
++class StandAside:
++    FIRST_S = 1.0
++    LONGEST_S = 1.0  # a step that hung says nothing about batch work
++
++    def __init__(self, share: float, block_size: int, budget: int) -> None:
++        self.share = share
++        self.block_size = block_size
++        self.budget = budget  # tokens of a step
++        # Times of time.monotonic().
++        self._first_until = 0.0  # the end of that first second
++        self._until = 0.0  # no batch work beside others before this
++        self._sent: dict[int, float] = {}  # shared steps in flight: when they left
++        self._last_end = 0.0  # when the output of the latest step came
++        self._here = False  # someone goes first
++        self._waits_since = 0.0  # since then one of them has waited to start
++        self._stuck = False  # batch work sat out the last step, and nobody ran in it
++        # What holds for the step that is being chosen.
++        self.on = False
++        self._runs = False  # one that goes first can be in it
++        self._out = False  # batch work is not in it
++        self._prompt_left = 0  # tokens a batch prompt can have
++        self._num_drafts = sys.maxsize
++        self._shared = False
++        if share > 0:
++            logger.info(
++                "E115j batch work (priority above 0) stands aside: %g of the time", share
++            )
++
++    def begin(
++        self,
++        running: "list[Request]",
++        waiting: "Iterable[Request]",
++        is_done: "Callable[[Request], bool]",
++        drafts_by_size: list[int] | None,
++    ) -> None:
++        """A new step is chosen."""
++        stuck, self._stuck = self._stuck, False
++        self.on = self._shared = False
++        share = tuned("aside", self.share)
++        if not 0 < share < 1:
++            return
++        batch = waits = self._runs = False
++        for request in running:
++            if request.priority > 0:
++                batch = True
++            elif not is_done(request):
++                self._runs = True
++        for request in waiting:
++            if request.priority > 0:
++                batch = True
++            else:
++                waits = True
++        here = self._runs or waits
++        now = time.monotonic()
++        if not waits:
++            self._waits_since = now
++        if here and not self._here:
++            self._first_until = now + self.FIRST_S
++            self._until = max(self._until, self._first_until)
++        self._here = here
++        self.on = here and batch and not stuck
++        if not self.on:
++            return
++        turn = now >= self._until and not self._sent
++        held_up = now - self._waits_since > self.FIRST_S
++        self._out = self._stuck = self._runs and not turn and not held_up
++        held = self._out or now < self._first_until
++        self._prompt_left = 0 if held else self.block_size
++        widths = [
++            len(request.spec_token_ids)
++            for request in running
++            if request.spec_token_ids
++            and not (self._out and request.priority > 0)
++            and not is_done(request)
++        ]
++        self._num_drafts = min(widths, default=sys.maxsize)
++        if widths and drafts_by_size is not None:
++            self._num_drafts = min(self._num_drafts, drafts_by_size[len(widths)])
++
++    def sits_out(self, request: "Request", is_prompt: bool) -> bool:
++        """Whether `request` is not in this step."""
++        return (
++            self.on
++            and request.priority > 0
++            and (self._out or (is_prompt and self._prompt_left <= 0))
++        )
++
++    def max_tokens(self, request: "Request", is_prompt: bool) -> int:
++        """The most tokens that `request` can have in this step."""
++        if not self.on:
++            return sys.maxsize
++        if is_prompt:
++            return self._prompt_left if request.priority > 0 else sys.maxsize
++        return 1 + self._num_drafts if request.spec_token_ids else sys.maxsize
++
++    def add(self, request: "Request", is_prompt: bool) -> None:
++        """`request` is in this step."""
++        self._stuck = False
++        if self.on and request.priority > 0:
++            self._shared = self._runs
++            if is_prompt:
++                self._prompt_left = 0
++
++    def sent(self, step: "SchedulerOutput") -> None:
++        """The step is chosen."""
++        if step.total_num_scheduled_tokens > self.budget - self.block_size:
++            self._waits_since = time.monotonic()
++        if self._shared:
++            self._sent[id(step)] = time.monotonic()
++
++    def done(self, step: "SchedulerOutput") -> None:
++        """The output of `step` is here."""
++        now = time.monotonic()
++        sent = self._sent.pop(id(step), None)
++        if sent is not None:
++            took = min(now - max(sent, self._last_end), self.LONGEST_S)
++            share = tuned("aside", self.share)
++            if 0 < share < 1:
++                self._until = now + took * (1 / share - 1)
++        self._last_end = now
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 72b6a20..f62266d 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -50,6 +50,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock
+ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
++from vllm.v1.core.sched.meow_aside import StandAside
+ from vllm.v1.core.sched.output import (
+     CachedRequestData,
+     GrammarOutput,
+@@ -163,6 +164,7 @@ def _meow_running_inblock_cut(
+ 
+ class Scheduler(SchedulerInterface):
+     _encoder_cache_epoch: int = 0
++    _meow_aside = StandAside(0.0, 0, 0)  # off, for an object made without __init__
+ 
+     def __init__(
+         self,
+@@ -484,6 +486,13 @@ class Scheduler(SchedulerInterface):
+         self._meow_mix_idle_pauses = 0  # pauses in a row that admitted nobody
+         self._meow_mix_stuck = False  # no prompt could use its share of a step
+ 
++        # E115j (VLLM_MEOW_ASIDE=s, default 0 = off): batch work gives way
++        self._meow_aside = StandAside(
++            float(os.environ.get("VLLM_MEOW_ASIDE", "0") or 0),
++            self.block_size,
++            self.max_num_scheduled_tokens,
++        )
++
+         # Create the KV cache manager.
+         if hash_block_size is None:
+             hash_block_size = block_size
+@@ -1137,6 +1146,13 @@ class Scheduler(SchedulerInterface):
+             )
+ 
+         mix_shares = self._meow_mix_shares(num_eligible_reqs)
++        aside = self._meow_aside
++        aside.begin(
++            self.running,
++            itertools.chain(self.waiting, self.kv_holding_waiting, self.async_kv_waiting),
++            self._needs_no_more_steps,
++            self.dynamic_sd_lookup,
++        )
+ 
+         # First, schedule the RUNNING requests.
+         req_index = 0
+@@ -1170,6 +1186,10 @@ class Scheduler(SchedulerInterface):
+                 req_index += 1
+                 continue
+ 
++            if aside.sits_out(request, request.is_prefill_chunk):
++                req_index += 1
++                continue
++
+             num_new_tokens = (
+                 request.num_tokens_with_spec
+                 + request.num_output_placeholders
+@@ -1183,7 +1203,10 @@ class Scheduler(SchedulerInterface):
+                     req_index += 1
+                     continue
+             num_new_tokens = min(
+-                num_new_tokens, token_budget, input_budget - draft_slots
++                num_new_tokens,
++                token_budget,
++                input_budget - draft_slots,
++                aside.max_tokens(request, request.is_prefill_chunk),
+             )
+ 
+             # Make sure the input position does not exceed the max model len.
+@@ -1383,6 +1406,7 @@ class Scheduler(SchedulerInterface):
+             num_scheduled_tokens[request_id] = num_new_tokens
+             if mix_shares and request_id in mix_shares:
+                 self._meow_mix_stuck = False
++            aside.add(request, request.is_prefill_chunk)
+             token_budget -= num_new_tokens
+             input_budget -= num_new_tokens + draft_slots
+             req_index += 1
+@@ -1493,6 +1517,10 @@ class Scheduler(SchedulerInterface):
+                 request = request_queue.peek_request()
+                 request_id = request.request_id
+ 
++                if aside.sits_out(request, is_prompt=True):
++                    skip_request(request_queue)
++                    continue
++
+                 ready_to_schedule = self._handle_blocked_waiting_request(request)
+                 if not ready_to_schedule:
+                     skip_request(request_queue)
+@@ -1768,6 +1796,9 @@ class Scheduler(SchedulerInterface):
+ 
+                     if 0 < long_prefill_token_threshold < num_new_tokens:
+                         num_new_tokens = long_prefill_token_threshold
++                    num_new_tokens = min(
++                        num_new_tokens, aside.max_tokens(request, is_prompt=True)
++                    )
+                     if (
+                         self._meow_mix_left is not None
+                         and num_new_tokens > self._MEOW_MIX_SMALL
+@@ -2029,6 +2060,7 @@ class Scheduler(SchedulerInterface):
+                 ):
+                     self._meow_mix_left -= num_new_tokens
+                     self._meow_mix_rounds_left = self._meow_mix_rounds
++                aside.add(request, is_prompt=True)
+                 request.status = RequestStatus.RUNNING
+                 request.num_computed_tokens = num_computed_tokens
+                 self._set_kv_fetch_stage(request, None)
+@@ -2236,6 +2268,7 @@ class Scheduler(SchedulerInterface):
+         if self.defer_block_free and total_num_scheduled_tokens > 0:
+             self.sched_step_seq += 1
+ 
++        aside.sent(scheduler_output)
+         with record_function_or_nullcontext("schedule: update_after_schedule"):
+             self._update_after_schedule(scheduler_output)
+         if (
+@@ -2790,6 +2823,7 @@ class Scheduler(SchedulerInterface):
+             or scheduler_output is self._idle_step
+         ):
+             self._idle_step = None
++        self._meow_aside.done(scheduler_output)
+         sampled_token_ids = model_runner_output.sampled_token_ids
+         logprobs = model_runner_output.logprobs
+         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict

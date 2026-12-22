@@ -48,3 +48,20 @@ E106-head-fix-fold.patch
 E106f-qsa-workspace-guard.patch
 E106g-inblock-running-chunk.patch
 E106h-b4-side-blocks.patch
+# v2.4 to v2.6 (2026-12-22 and 12-23)
+E115a-late-choice.patch
+E115b-mix-chunk.patch
+E115c-draft-short.patch
+E115d-hostmemo.patch
+E115e-lmcache-gate-ahead.patch
+E115f-store-only-computed.patch
+E115g-answer-state.patch
+E115h-allreduce-pipe.patch
+E115i-refuse-bad-requests.patch
+E115j-batch-aside.patch
+E115k-priority-room.patch
+E119-card-tier.patch
+E120a-unsent-pictures.patch
+E120b-failed-load-queue.patch
+E120c-stores-before-reuse.patch
+E120d-hidden-reasoning-grammar.patch

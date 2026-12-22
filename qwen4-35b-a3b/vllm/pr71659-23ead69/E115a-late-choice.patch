@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115a: the step after a long one is chosen late
+
+Two steps are in flight, so the next one is chosen when the running one starts. While a long
+prompt is read both take 0.6 s and longer, and a request that arrives in the first waits for the
+end of the second. VLLM_MEOW_LATE_MS=<m>: the step after a long one is chosen m ms before the
+long one should end, so that requests which arrive meanwhile are in it. How long steps take is
+learned from the steps before (vllm/v1/engine/meow_late.py). 0 or unset: as upstream.
+VLLM_MEOW_TUNE=<json file> (vllm/meow_tune.py) is for tests: settings to change while the engine
+runs.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E115a.
+---
+ vllm/meow_tune.py           | 26 ++++++++++++
+ vllm/v1/engine/core.py      | 35 ++++++++++++++--
+ vllm/v1/engine/meow_late.py | 79 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 136 insertions(+), 4 deletions(-)
+ create mode 100644 vllm/meow_tune.py
+ create mode 100644 vllm/v1/engine/meow_late.py
+
+diff --git a/vllm/meow_tune.py b/vllm/meow_tune.py
+new file mode 100644
+index 0000000..a00d882
+--- /dev/null
++++ b/vllm/meow_tune.py
+@@ -0,0 +1,26 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""E115a: settings that a test changes on a running engine, so that two of them are
++compared on the same requests (VLLM_MEOW_TUNE=<json file>; not set on the live engine)."""
++
++import json
++import os
++from typing import Any
++
++_PATH = os.environ.get("VLLM_MEOW_TUNE")
++_seen: tuple[Any, dict[str, Any]] = (None, {})
++
++
++def tuned(key: str, default: Any) -> Any:
++    if not _PATH:
++        return default
++    global _seen
++    try:
++        s = os.stat(_PATH)
++        stamp = (s.st_mtime_ns, s.st_size, s.st_ino)
++        if _seen[0] != stamp:  # parsed once per change: this runs several times a step
++            with open(_PATH) as f:
++                _seen = (stamp, json.load(f))
++        return _seen[1].get(key, default)
++    except (OSError, ValueError):
++        return default
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index cfb98b6..11c7dd8 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -100,6 +100,7 @@ from vllm.v1.engine import (
+     UtilityOutput,
+     UtilityResult,
+ )
++from vllm.v1.engine.meow_late import StepClock
+ from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
+ from vllm.v1.engine.utils import (
+     EngineHandshakeMetadata,
+@@ -249,6 +250,10 @@ class EngineCore:
+             and parallel_config.data_parallel_size == 1
+         )
+ 
++        # E115a (VLLM_MEOW_LATE_MS): see meow_late.py
++        late_ms = float(os.environ.get("VLLM_MEOW_LATE_MS", "0") or 0)
++        self._meow_clock = StepClock(late_ms) if late_ms > 0 else None
++
+         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
+         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
+ 
+@@ -756,10 +761,13 @@ class EngineCore:
+         return future.result()
+ 
+     def _handle_inputs_while_waiting(
+-        self, future: Future[Any], stop_on_add: bool = False
++        self,
++        future: Future[Any],
++        stop_on_add: bool = False,
++        until: float | None = None,
+     ) -> bool:
+-        """Handle inputs until the output is ready. Returns True if `stop_on_add`
+-        and a request was added first."""
++        """Handle inputs until the output is ready, or time.monotonic() is `until`.
++        Returns True if `stop_on_add` and a request was added first."""
+         return False
+ 
+     def post_step(self, model_executed: bool) -> None:
+@@ -795,6 +803,13 @@ class EngineCore:
+         # Note that this is not blocking.
+         assert len(batch_queue) < self.batch_queue_size
+ 
++        clock = self._meow_clock
++        if clock is not None and len(batch_queue) == 1 and self.deferred_step is None:
++            running_future, running_step, _ = batch_queue[0]
++            choose_at = clock.choose_next_at(running_step)
++            if choose_at is not None:
++                self._handle_inputs_while_waiting(running_future, until=choose_at)
++
+         model_executed = False
+         # Workers need a deferred step's sample_tokens() before the next step.
+         if self.deferred_step is None and self.scheduler.should_schedule():
+@@ -803,6 +818,8 @@ class EngineCore:
+                 exec_future = self.model_executor.execute_model(
+                     scheduler_output, non_block=True
+                 )
++            if clock is not None:
++                clock.sent(scheduler_output, self.scheduler.requests)
+             if not self.is_mm_encoder_only:
+                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
+             if model_executed:
+@@ -861,6 +878,8 @@ class EngineCore:
+                 # call failed - raise that exception.
+                 exec_model_fut.result()
+                 raise RuntimeError("unexpected error")
++        if clock is not None:
++            clock.done(scheduler_output)
+         iteration_details = self._untimed_iteration_details(scheduler_output)
+ 
+         # Before processing the model output, process any aborts that happened
+@@ -2010,7 +2029,10 @@ class EngineCoreProc(EngineCore):
+         return True
+ 
+     def _handle_inputs_while_waiting(
+-        self, future: Future[Any], stop_on_add: bool = False
++        self,
++        future: Future[Any],
++        stop_on_add: bool = False,
++        until: float | None = None,
+     ) -> bool:
+         """Handle new requests and aborts while waiting for a step's output."""
+         poll: Callable[[], bool] | None = getattr(future, "poll", None)
+@@ -2030,6 +2052,11 @@ class EngineCoreProc(EngineCore):
+                             return True
+                     else:
+                         self._deferred_inputs.append(req)
++                elif until is not None:
++                    left = until - time.monotonic()
++                    if left <= 0:
++                        break
++                    time.sleep(min(left, _INPUT_POLL_INTERVAL_S))
+                 elif time.monotonic() < spin_deadline:
+                     # Spin on something cheaper than poll(), to leave the GIL
+                     # free more of the time for the input and output threads.
+diff --git a/vllm/v1/engine/meow_late.py b/vllm/v1/engine/meow_late.py
+new file mode 100644
+index 0000000..ae644e8
+--- /dev/null
++++ b/vllm/v1/engine/meow_late.py
+@@ -0,0 +1,79 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""E115a (VLLM_MEOW_LATE_MS=m, 0 = off): what runs after a long step is chosen late.
++
++Two steps are in flight, so the next one is chosen when the running one starts. While a
++long prompt is read both take 0.6 s and longer, and a request that arrives in the first
++waits for the end of the second. The card starts the second when the first ends, so it
++is enough to choose it m ms before that: requests that arrived meanwhile are in it. When
++the running step should end is learned from the steps before it; when it ends earlier,
++the next one is chosen at once and the card waits a few ms for it.
++"""
++
++import time
++from typing import TYPE_CHECKING
++
++from vllm.meow_tune import tuned
++
++if TYPE_CHECKING:
++    from vllm.v1.core.sched.output import SchedulerOutput
++    from vllm.v1.request import Request
++
++
++class StepClock:
++    MIN_MS = 150.0  # shorter steps are not waited for
++    MIN_TOKENS = 1024  # steps of at least that many tell the time of a token
++
++    def __init__(self, late_ms: float) -> None:
++        self.late_ms = late_ms
++        # Starting values from Glimmer on the two cards, a little below the truth: to
++        # choose early costs a request a longer wait once, to choose late idles the card.
++        self.ms_per_token = 0.25
++        self.ms_per_embed = {"image": 0.15, "video": 0.5}  # looking at it
++        self._steps: dict[int, tuple[float, int, dict[str, int]]] = {}
++        self._last_end = 0.0
++
++    def sent(self, step: "SchedulerOutput", requests: "dict[str, Request]") -> None:
++        """`step` was given to the workers."""
++        embeds: dict[str, int] = {}
++        for request_id, inputs in step.scheduled_encoder_inputs.items():
++            request = requests.get(request_id)
++            for i in inputs if request is not None else ():
++                kind = request.mm_features[i].modality
++                embeds[kind] = embeds.get(kind, 0) + request.get_num_encoder_embeds(i)
++        self._steps[id(step)] = (
++            time.monotonic(),
++            step.total_num_scheduled_tokens,
++            embeds,
++        )
++
++    def choose_next_at(self, step: "SchedulerOutput") -> float | None:
++        """The time.monotonic() at which to choose what follows `step`, which runs.
++        None: now."""
++        late_ms = tuned("late_ms", self.late_ms)
++        if id(step) not in self._steps or late_ms <= 0:
++            return None
++        sent, num_tokens, embeds = self._steps[id(step)]
++        ms = num_tokens * self.ms_per_token + sum(
++            n * self.ms_per_embed.get(kind, 0.0) for kind, n in embeds.items()
++        )
++        if ms < self.MIN_MS:
++            return None
++        return max(sent, self._last_end) + (ms - max(late_ms, 0.08 * ms)) / 1000
++
++    def done(self, step: "SchedulerOutput") -> None:
++        """The output of `step` is here."""
++        now = time.monotonic()
++        start, self._last_end = self._last_end, now
++        if id(step) not in self._steps:
++            return
++        sent, num_tokens, embeds = self._steps.pop(id(step))
++        ms = (now - max(sent, start)) * 1000
++        if num_tokens < self.MIN_TOKENS and not embeds:
++            return
++        if not embeds:
++            self.ms_per_token = (self.ms_per_token + ms / num_tokens) / 2
++        elif len(embeds) == 1:
++            ((kind, n),) = embeds.items()
++            new = max(0.0, ms - num_tokens * self.ms_per_token) / n
++            self.ms_per_embed[kind] = (self.ms_per_embed.get(kind, new) + new) / 2

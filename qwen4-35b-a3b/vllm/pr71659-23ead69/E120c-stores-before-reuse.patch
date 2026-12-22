@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E120c: wait for the stores before a step zeroes or copies
+ into their blocks
+
+The scheduler gives the blocks of a preempted request to another one in the same step. The wait
+for the connector's stores that still read them came after the step had zeroed the new attention
+blocks and made its copy-on-write copies: a store in flight then put zeros or another prompt's KV
+under the preempted request's keys. Backport of upstream #59410 (aa151b40). No switch.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E120c.
+---
+ vllm/v1/worker/gpu/kv_connector.py        | 18 ++++++++++++++++--
+ vllm/v1/worker/gpu/model_runner.py        |  3 +++
+ vllm/v1/worker/mm_encoder_model_runner.py |  1 +
+ 3 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/vllm/v1/worker/gpu/kv_connector.py b/vllm/v1/worker/gpu/kv_connector.py
+index 291b4ec..b021ebd 100644
+--- a/vllm/v1/worker/gpu/kv_connector.py
++++ b/vllm/v1/worker/gpu/kv_connector.py
+@@ -56,7 +56,14 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
+ 
+ 
+ class KVConnector:
+-    """KVConnector interface used by GPUModelRunner."""
++    """KVConnector interface used by GPUModelRunner.
++
++    The runner calls handle_preemptions before request-state updates can
++    overwrite KV cache blocks.
++    """
++
++    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
++        pass
+ 
+     def pre_forward(
+         self,
+@@ -150,6 +157,14 @@ class ActiveKVConnector(KVConnector):
+         self._last_step_time = 0.0
+         self._next_poll_time = 0.0
+ 
++    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
++        if self._disabled:
++            return
++
++        kv_connector_metadata = scheduler_output.kv_connector_metadata
++        assert kv_connector_metadata is not None
++        self.kv_connector.handle_preemptions(kv_connector_metadata)
++
+     def pre_forward(
+         self,
+         scheduler_output: "SchedulerOutput",
+@@ -164,7 +179,6 @@ class ActiveKVConnector(KVConnector):
+         self._last_step_time = time.monotonic()
+         kv_connector_metadata = scheduler_output.kv_connector_metadata
+         assert kv_connector_metadata is not None
+-        self.kv_connector.handle_preemptions(kv_connector_metadata)
+         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
+         self._pending_load_kwargs = self._build_load_kwargs(
+             scheduler_output, input_batch, attn_metadata
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 93e9bd9..56caa37 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2054,6 +2054,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         valid_dummy_state_slots: bool = False,
+         randomize_inputs: bool = False,
+     ) -> ModelRunnerOutput | IntermediateTensors | None:
++        # Drain transfers that still read pages this step may reuse: the new
++        # blocks are zeroed and copied into by update_requests (vLLM #59410).
++        self.kv_connector.handle_preemptions(scheduler_output)
+         if not dummy_run:
+             self.draft_tokens_handler.begin_step(scheduler_output)
+             # Update the request states.
+diff --git a/vllm/v1/worker/mm_encoder_model_runner.py b/vllm/v1/worker/mm_encoder_model_runner.py
+index e51fa7b..420914f 100644
+--- a/vllm/v1/worker/mm_encoder_model_runner.py
++++ b/vllm/v1/worker/mm_encoder_model_runner.py
+@@ -131,6 +131,7 @@ class MMEncoderModelRunner(GPUModelRunner):
+     ) -> ModelRunnerOutput:
+         assert not dummy_run, "An encoder-only instance runs no dummy batch."
+ 
++        self.kv_connector.handle_preemptions(scheduler_output)
+         with self.input_tensor_semaphore():
+             self.update_pp_decode_requests()
+             self.finish_requests(scheduler_output)

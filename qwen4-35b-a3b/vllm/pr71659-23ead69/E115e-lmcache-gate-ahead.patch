@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115e: no LMCache lookup for the new end of a turn
+
+VLLM_MEOW_LMCGATE_AHEAD=<n> (0 or unset = off; with E083's lmcgate): a turn whose new end is at
+most n full LMCache chunks sends no lookup when this engine neither stored nor found the first of
+them. That text is new, so the lookup finds nothing and holds the turn back. When an earlier run
+of the engine had stored it after all, at most n chunks are computed again.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E115e.
+---
+ vllm/meow_lmcgate.py | 33 ++++++++++++++++++++++++++++-----
+ vllm/meow_turn.py    |  8 +++++++-
+ 2 files changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/meow_lmcgate.py b/vllm/meow_lmcgate.py
+index 2eb4fb1..bbfdceb 100644
+--- a/vllm/meow_lmcgate.py
++++ b/vllm/meow_lmcgate.py
+@@ -22,6 +22,12 @@
+ # If the request is not admitted in that step and its local hit shrinks, the next poll is not
+ # gated, the stored-token count is reset to 0 (as for a fresh tracker) and a normal lookup is sent
+ # with the current local hit: the gate never leaves an E033 skip floor behind (E085).
++# E115e, VLLM_MEOW_LMCGATE_AHEAD=<n>: a conversation's next turn whose local hit ends at most n
++# full chunks before the end of the range is gated too, when this connector neither stored nor
++# found the first chunk after the hit. That chunk is new text (72% of real agent turns have one;
++# 775 lookups of 2026-12-20..22 loaded something 48 times, mostly without a local hit or for chunks
++# this engine had stored itself), and the lookup holds the turn back 12 to 30 ms. When the chunks
++# were stored by an earlier run of the engine after all, at most n chunks are computed again.
+ # Not gated: a request with a lookup in flight or past PREFETCHING, and BYPASS/failed-load states
+ # (the base class handles those).
+ # Unset switch: this module returns the class unchanged.
+@@ -61,7 +67,9 @@ def maybe_gate(base):
+             self._meow_gated: set[str] = set()
+             self._meow_reqs: dict = {}
+             self._meow_keys: OrderedDict = OrderedDict()
+-            self._meow_gate_stats = {"gated": 0, "looked_up": 0, "ungated_after_gate": 0}
++            self._meow_gate_stats = {
++                "gated": 0, "new_end": 0, "looked_up": 0, "ungated_after_gate": 0,
++            }
+             hbs = resolve_kv_cache_block_sizes(self._kv_cache_config, self._vllm_config)[1]
+             chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
+             self._meow_hbs = hbs if hbs and chunk % hbs == 0 else 0
+@@ -84,6 +92,17 @@ def maybe_gate(base):
+                 hit += chunk
+             return hit
+ 
++        def _meow_new_end(self, request, num_computed_tokens: int, end: int, chunk: int) -> bool:
++            """A few full chunks after a local hit, the first of them unknown here."""
++            start = num_computed_tokens // chunk * chunk
++            if not start or not 0 < end - start <= _meow_turn.LMCGATE_AHEAD * chunk:
++                return False
++            key = self._meow_key(request, start + chunk)
++            if key is None or key in self._meow_keys:
++                return False
++            self._meow_gate_stats["new_end"] += 1
++            return True
++
+         def get_num_new_matched_tokens(self, request, num_computed_tokens):
+             if not hasattr(self, "_meow_gated"):
+                 self._meow_init()
+@@ -98,7 +117,10 @@ def maybe_gate(base):
+                 and tracker.state == LMCacheMPRequestState.PREFETCHING
+                 and tracker.lookup_started_at is None
+                 and rid not in getattr(adapter, "_pending_lookups", {})
+-                and num_computed_tokens >= end
++                and (
++                    num_computed_tokens >= end
++                    or self._meow_new_end(request, num_computed_tokens, end, chunk)
++                )
+             ):
+                 align = self._hit_alignment_tokens
+                 tracker.num_vllm_hit_tokens = num_computed_tokens // align * align
+@@ -107,9 +129,10 @@ def maybe_gate(base):
+                 st = self._meow_gate_stats
+                 st["gated"] += 1
+                 if st["gated"] in (1, 10, 100) or st["gated"] % 500 == 0:
+-                    logger.info("E083 lmcgate: gated %d, looked up %d, ungated after gate %d, "
+-                                "stored chunk ends known %d", st["gated"], st["looked_up"],
+-                                st["ungated_after_gate"], len(self._meow_keys))
++                    logger.info("E083 lmcgate: gated %d (%d with a new end), looked up %d, "
++                                "ungated after gate %d, stored chunk ends known %d", st["gated"],
++                                st["new_end"], st["looked_up"], st["ungated_after_gate"],
++                                len(self._meow_keys))
+                 return 0, False
+             if rid in self._meow_gated:
+                 # Gated earlier, not admitted, and the local hit no longer covers the range.
+diff --git a/vllm/meow_turn.py b/vllm/meow_turn.py
+index 74d06c0..b07b69b 100644
+--- a/vllm/meow_turn.py
++++ b/vllm/meow_turn.py
+@@ -43,6 +43,8 @@
+ #             below the local one there, which loads nothing, so scheduling is unchanged; the
+ #             lookup's 6-21 ms queue wait (measured) and its E033 skip-floor lock release go away.
+ #             Stores start at the local hit's chunk floor, as after a lookup that hit up to it.
++#             VLLM_MEOW_LMCGATE_AHEAD=<n> (E115e) also gates a turn whose new end is at most n full
++#             chunks, when this engine never stored the first of them.
+ #   hostmemo  (E115d) what a long conversation's next turn has in common with the last one is
+ #             not computed again on the host. Same results, less time before the step:
+ #             - the block hashes of the longest common beginning come from an earlier prompt
+@@ -102,6 +104,8 @@ STEPLOG = "steplog" in PARTS
+ INBLOCK = "inblock" in PARTS
+ LMCGATE = "lmcgate" in PARTS
+ HOSTMEMO = "hostmemo" in PARTS
++# E115e, chunks: the longest new end of a turn that lmcgate does not look up (0 = look it up).
++LMCGATE_AHEAD = max(0, int(os.environ.get("VLLM_MEOW_LMCGATE_AHEAD", "0")))
+ TOKMEMO_MIN = max(1, int(os.environ.get("VLLM_MEOW_TURN_TOKMEMO_MIN", "1")))
+ TOKMEMO_BYTES = max(1, int(os.environ.get("VLLM_MEOW_TURN_TOKMEMO_MB", "256"))) << 20
+ 
+@@ -125,7 +129,9 @@ def describe() -> str:
+     if INBLOCK:
+         bits.append("inblock (in-block turn checkpoint into the null column before it: one step)")
+     if LMCGATE:
+-        bits.append("lmcgate (no LMCache lookup when the local hit covers every full chunk)")
++        bits.append("lmcgate (no LMCache lookup when the local hit covers every full chunk"
++                    + (f" or all but the last {LMCGATE_AHEAD}, not stored by us" if LMCGATE_AHEAD else "")
++                    + ")")
+     if HOSTMEMO:
+         bits.append("hostmemo (block hashes, ids and template work of the last turn reused)")
+     return (

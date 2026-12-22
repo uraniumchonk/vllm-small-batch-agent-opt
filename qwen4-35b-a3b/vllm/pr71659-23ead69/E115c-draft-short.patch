@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115c: the draft count follows the acceptance just seen
+
+The number of drafts by batch size is set for text that the drafter knows well. Where few of the
+first drafts are accepted, as in prose, the last positions of a long draft cost more than they
+bring. VLLM_MEOW_DRAFT_SHORT='{"1":2}' has the count per batch size for such text,
+VLLM_MEOW_DRAFT_FIT_MIN (0.85) says how many of the first three drafts must be accepted on
+average to keep the usual count. Unset: as upstream. The tests' settings file (VLLM_MEOW_TUNE)
+reaches the scheduler's settings here.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E115c.
+---
+ vllm/v1/core/sched/scheduler.py | 66 +++++++++++++++++++++++++++++++--
+ vllm/v1/request.py              |  4 ++
+ 2 files changed, 67 insertions(+), 3 deletions(-)
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 897959e..59049eb 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import json
+ import os
+ import time
+ from collections import defaultdict, deque
+@@ -454,6 +455,21 @@ class Scheduler(SchedulerInterface):
+                 vllm_num_speculative_tokens=self.num_spec_tokens,
+             )
+ 
++        # E115c (VLLM_MEOW_DRAFT_SHORT='{"1":7,"4":3}', default off): draft counts by
++        # batch size for text whose drafts fit badly, see `_meow_num_drafts`.
++        self._meow_short_drafts = {
++            int(n): k
++            for n, k in json.loads(
++                os.environ.get("VLLM_MEOW_DRAFT_SHORT", "") or "{}"
++            ).items()
++        }
++        self._meow_fit_min = float(os.environ.get("VLLM_MEOW_DRAFT_FIT_MIN", "0.85"))
++        # VLLM_MEOW_TUNE=<json file>, for tests: settings to change while the engine
++        # runs, read again when the file changes.
++        self._meow_tune_path = os.environ.get("VLLM_MEOW_TUNE")
++        self._meow_tune_next = 0.0
++        self._meow_tune_mtime = 0
++
+         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+ 
+         # E115b (VLLM_MEOW_MIX_CHUNK, default 0 = off): `_meow_mix_shares`
+@@ -898,6 +914,46 @@ class Scheduler(SchedulerInterface):
+             num_new_tokens -= self.num_prefill_lookahead - remaining
+         return max(num_new_tokens, 0)
+ 
++    def _meow_tune(self) -> None:
++        now = time.monotonic()
++        if now < self._meow_tune_next:
++            return
++        self._meow_tune_next = now + 0.2
++        try:
++            mtime = os.stat(self._meow_tune_path).st_mtime_ns
++            if mtime == self._meow_tune_mtime:
++                return
++            with open(self._meow_tune_path) as f:
++                new = json.load(f)
++        except (OSError, ValueError):
++            return
++        self._meow_tune_mtime = mtime
++        self._meow_mix_chunk = new.get("mix_chunk", self._meow_mix_chunk)
++        self._meow_mix_rounds = new.get("mix_rounds", self._meow_mix_rounds)
++        self._meow_mix_alone = new.get("mix_alone", self._meow_mix_alone)
++        self._meow_fit_min = new.get("fit_min", self._meow_fit_min)
++        if self.dynamic_sd_lookup is not None and "drafts" in new:
++            self.dynamic_sd_lookup = [0, *new["drafts"]]
++        if "short_drafts" in new:
++            self._meow_short_drafts = {int(n): k for n, k in new["short_drafts"].items()}
++        logger.info("E115c tune: %s", new)
++
++    def _meow_num_drafts(self, num_scheduled_tokens: dict[str, int]) -> int:
++        """Draft count of the next step of this batch. The configured count by batch
++        size is for text that the drafter knows well, as an agent's. Where few of the
++        first drafts are accepted, as in prose, the last positions of a long draft
++        hardly ever are, and checking them costs more than they bring: then
++        VLLM_MEOW_DRAFT_SHORT has the count."""
++        num_reqs = len(num_scheduled_tokens)
++        assert self.dynamic_sd_lookup is not None
++        num_drafts = self.dynamic_sd_lookup[num_reqs]
++        short = self._meow_short_drafts.get(num_reqs, num_drafts)
++        if short != num_drafts:
++            fits = [self.requests[r].meow_draft_fit for r in num_scheduled_tokens]
++            if sum(fits) < self._meow_fit_min * num_reqs:
++                return short
++        return num_drafts
++
+     # Work of up to this many tokens joins any step.
+     _MEOW_MIX_SMALL = 256
+ 
+@@ -1002,6 +1058,8 @@ class Scheduler(SchedulerInterface):
+ 
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+         self.current_step += 1
++        if self._meow_tune_path:
++            self._meow_tune()
+         # NOTE(woosuk) on the scheduling algorithm:
+         # There's no "decoding phase" nor "prefill phase" in the scheduler.
+         # Each request just has the num_computed_tokens and
+@@ -2111,9 +2169,7 @@ class Scheduler(SchedulerInterface):
+         # Dynamic speculative decoding: compute optimal K
+         num_spec_tokens_to_schedule = self.num_spec_tokens
+         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
+-            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+-                len(num_scheduled_tokens)
+-            ]
++            num_spec_tokens_to_schedule = self._meow_num_drafts(num_scheduled_tokens)
+ 
+         scheduler_output = SchedulerOutput(
+             scheduled_new_reqs=new_reqs_data,
+@@ -2849,6 +2905,10 @@ class Scheduler(SchedulerInterface):
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
++                if self._meow_short_drafts and num_verified >= 3:
++                    request.meow_draft_fit += 0.05 * (
++                        min(num_accepted, 3) - request.meow_draft_fit
++                    )
+                 # Rejections roll back num_computed_tokens (and, under async
+                 # scheduling, num_output_placeholders, which covers the spec
+                 # tokens). A stale rejection count predates the preemption
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+index 5019d52..35d72b7 100644
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -232,6 +232,10 @@ class Request:
+         # The number of times this request has been preempted by the scheduler.
+         self.num_preemptions = 0
+ 
++        # E115c (`Scheduler._meow_num_drafts`): how many of the first 3 drafts were
++        # accepted in the last steps, on average. Starts at what an agent's text has.
++        self.meow_draft_fit = 1.5
++
+         self.prefill_stats: PrefillStats | None = PrefillStats()
+ 
+         # Per-request speculative-decoding acceptance accumulator. Populated by

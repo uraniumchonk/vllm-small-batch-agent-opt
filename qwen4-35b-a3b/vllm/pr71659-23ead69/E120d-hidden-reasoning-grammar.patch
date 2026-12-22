@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E120d: include_reasoning=false does not put the grammar on
+ the thinking
+
+A request with response_format, thinking on and include_reasoning=false was constrained from its
+first token: the JSON came out as hidden reasoning and the content was empty. Backport of upstream
+#71180 (926d5b19). No switch.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E120d.
+---
+ vllm/entrypoints/openai/chat_completion/protocol.py | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+index 9e3e49d..a201bb6 100644
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -660,9 +660,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
+         Call after `adjust_request`, which may set `_grammar_from_parser`.
+         `True` constrains from the first generated token; `None` lets the
+         engine check the prompt with its own reasoning parser.
++        `include_reasoning` only filters the response, so it is not used here.
+         """
+-        if not self.include_reasoning:
+-            return True
+         if self._grammar_from_parser:
+             # The Mistral grammar already includes an optional `think?`
+             # rule that handles both reasoning and non-reasoning outputs.

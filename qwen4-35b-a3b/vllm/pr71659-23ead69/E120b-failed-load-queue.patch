@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E120b: a request whose load failed does not block the loaded
+ ones
+
+When the connector reports a load as failed with nothing valid, the request gives its blocks back
+but stayed first in the queue of those that hold blocks: it finds no room, the scan stops there,
+and requests whose load is complete wait behind it. Backport of upstream #59901 (1c9ba07d). No
+switch.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E120b.
+---
+ vllm/v1/core/sched/scheduler.py | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index d648fe0..9af434d 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1604,6 +1604,15 @@ class Scheduler(SchedulerInterface):
+                     skip_request(request_queue)
+                     continue
+ 
++                if (
++                    request_queue is self.kv_holding_waiting
++                    and not self._holds_kv_blocks(request)
++                ):
++                    # Its async KV load failed with no valid prefix, so
++                    # _update_waiting_for_remote_kv freed its blocks.
++                    self.waiting.prepend_request(request_queue.pop_request())
++                    continue
++
+                 if request.num_stale_output_tokens and not request.drop_stale_output:
+                     # Deliverable stale output still in flight: resuming now
+                     # could resample a position that output later delivers.

@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115b: long prompts share a small part of a step when others
+ are around
+
+Upstream a running prompt takes the whole token budget of each step: new requests are not
+admitted before it is read, and every answer gets one round per long step.
+VLLM_MEOW_MIX_CHUNK=<n>: with others around all long prompts together compute n tokens a step,
+first the one that has waited longest for its size. VLLM_MEOW_MIX_ROUNDS=<r>: r steps without
+them follow while answers are written. VLLM_MEOW_MIX_ALONE=1: a prompt that is alone computes n
+tokens a step, too. All unset by default (nothing changes without them).
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E115b.
+---
+ vllm/v1/core/sched/scheduler.py | 141 ++++++++++++++++++++++++++++++++
+ 1 file changed, 141 insertions(+)
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 81bac22..897959e 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -456,6 +456,18 @@ class Scheduler(SchedulerInterface):
+ 
+         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+ 
++        # E115b (VLLM_MEOW_MIX_CHUNK, default 0 = off): `_meow_mix_shares`
++        self._meow_mix_chunk = int(os.environ.get("VLLM_MEOW_MIX_CHUNK", "0") or 0)
++        self._meow_mix_rounds = int(os.environ.get("VLLM_MEOW_MIX_ROUNDS", "0") or 0)
++        self._meow_mix_alone = os.environ.get("VLLM_MEOW_MIX_ALONE", "0") == "1"
++        self._meow_mix_rounds_left = 0
++        # prompt tokens left for requests admitted in this step; None: no limit
++        self._meow_mix_left: int | None = None
++        self._meow_mix_paused = False  # the running prompts wait in this step
++        self._meow_mix_long_steps = 0  # steps with their tokens since the last pause
++        self._meow_mix_idle_pauses = 0  # pauses in a row that admitted nobody
++        self._meow_mix_stuck = False  # no prompt could use its share of a step
++
+         # Create the KV cache manager.
+         if hash_block_size is None:
+             hash_block_size = block_size
+@@ -886,6 +898,108 @@ class Scheduler(SchedulerInterface):
+             num_new_tokens -= self.num_prefill_lookahead - remaining
+         return max(num_new_tokens, 0)
+ 
++    # Work of up to this many tokens joins any step.
++    _MEOW_MIX_SMALL = 256
++
++    def _meow_mix_shares(self, num_eligible_reqs: int) -> dict[str, int] | None:
++        """E115b (VLLM_MEOW_MIX_CHUNK=n): the tokens that each prompt in `running`
++        may compute in this step, or None without a limit.
++
++        A step takes as long as it has tokens, and every request in it waits for
++        its end; a running prompt that takes the whole budget also keeps new
++        requests out until it is done. So with others around:
++        - all prompts together compute n tokens a step, first the one that has waited
++          longest for its size: a short one soon, and a long one is not passed over
++          for ever;
++        - VLLM_MEOW_MIX_ROUNDS steps without them follow, while answers are written;
++        - requests that wait for admission get a step before they go on.
++        A prompt that is alone has the whole budget, or with VLLM_MEOW_MIX_ALONE=1 n
++        tokens too: a request that arrives meanwhile waits for a shorter step.
++
++        A prompt that waits for room for its next picture has no share: that room is
++        held by prompts halfway through theirs, and these would wait for it. After a
++        step in which nobody could use a share there is one without limits."""
++        chunk = self._meow_mix_chunk
++        self._meow_mix_paused = False
++        stuck, self._meow_mix_stuck = self._meow_mix_stuck, False
++        alone = num_eligible_reqs <= 1 and not self._meow_mix_alone
++        if not chunk or alone or stuck:
++            self._meow_mix_left = None
++            self._meow_mix_long_steps = self._meow_mix_rounds_left = 0
++            return None
++        self._meow_mix_left = chunk
++        now = time.time()
++        prompts = []
++        answering = False
++        for request in self.running:
++            remaining = (
++                request.num_tokens_with_spec
++                + request.num_output_placeholders
++                - request.num_computed_tokens
++            )
++            if remaining > self._MEOW_MIX_SMALL:
++                waited = (now - request.arrival_time) / remaining
++                prompts.append((waited, remaining, request.request_id))
++            elif remaining > 0:
++                answering = True
++        if not prompts:
++            self._meow_mix_long_steps = self._meow_mix_rounds_left = 0
++            return None
++        can_admit = self._meow_mix_can_admit()
++        if answering and self._meow_mix_rounds_left > 0:
++            self._meow_mix_rounds_left -= 1
++            self._meow_mix_paused = can_admit
++        elif can_admit and self._meow_mix_long_steps > min(
++            self._meow_mix_idle_pauses, 4
++        ):
++            # After pauses that admitted nobody (a cache lookup or load that is
++            # not ready, no free blocks), more steps pass before the next one.
++            self._meow_mix_paused = True
++            self._meow_mix_long_steps = 0
++        else:
++            self._meow_mix_long_steps += 1
++            self._meow_mix_rounds_left = self._meow_mix_rounds
++            prompts.sort(reverse=True)
++            shares = {}
++            for _, remaining, request_id in prompts:
++                share = min(remaining, self._meow_mix_left)
++                if share and self._meow_waits_for_picture_room(request_id):
++                    share = 0
++                shares[request_id] = share
++                self._meow_mix_left -= share
++            self._meow_mix_stuck = True  # until one of them is scheduled
++            return shares
++        return {request_id: 0 for _, _, request_id in prompts}
++
++    def _meow_waits_for_picture_room(self, request_id: str) -> bool:
++        """Whether the next token of this prompt is part of an encoder input that is
++        not encoded yet and that the encoder cache has no room for."""
++        request = self.requests[request_id]
++        if not request.has_encoder_inputs:
++            return False
++        done = request.num_computed_tokens - request.num_output_placeholders
++        lo, hi = get_mm_features_in_window(
++            request.mm_features, start=done, end=done + 1
++        )
++        cache = self.encoder_cache_manager
++        return any(
++            cache.get_cached_num_encoder_embeds(request, i) is None
++            and request.get_num_encoder_embeds(i) > cache.num_freeable_slots
++            for i in range(lo, hi)
++        )
++
++    def _meow_mix_can_admit(self) -> bool:
++        """Whether a request waits that this step could start."""
++        if (
++            len(self.running) + self.num_waiting_for_streaming_input
++            >= self.max_num_active_reqs
++        ):
++            return False
++        return bool(self.waiting or self.async_kv_waiting) or any(
++            request.request_id in self.finished_recving_kv_req_ids
++            for request in self.kv_holding_waiting
++        )
++
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+         self.current_step += 1
+         # NOTE(woosuk) on the scheduling algorithm:
+@@ -964,6 +1078,8 @@ class Scheduler(SchedulerInterface):
+                 long_prefill_token_threshold, input_budget // num_eligible_reqs
+             )
+ 
++        mix_shares = self._meow_mix_shares(num_eligible_reqs)
++
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -1003,6 +1119,11 @@ class Scheduler(SchedulerInterface):
+             )
+             if 0 < long_prefill_token_threshold < num_new_tokens:
+                 num_new_tokens = long_prefill_token_threshold
++            if mix_shares and request.request_id in mix_shares:
++                num_new_tokens = min(num_new_tokens, mix_shares[request.request_id])
++                if num_new_tokens == 0:  # another prompt's turn, or a new request's
++                    req_index += 1
++                    continue
+             num_new_tokens = min(
+                 num_new_tokens, token_budget, input_budget - draft_slots
+             )
+@@ -1202,6 +1323,8 @@ class Scheduler(SchedulerInterface):
+             request_id = request.request_id
+             req_to_new_blocks[request_id] = new_blocks
+             num_scheduled_tokens[request_id] = num_new_tokens
++            if mix_shares and request_id in mix_shares:
++                self._meow_mix_stuck = False
+             token_budget -= num_new_tokens
+             input_budget -= num_new_tokens + draft_slots
+             req_index += 1
+@@ -1587,6 +1710,13 @@ class Scheduler(SchedulerInterface):
+ 
+                     if 0 < long_prefill_token_threshold < num_new_tokens:
+                         num_new_tokens = long_prefill_token_threshold
++                    if (
++                        self._meow_mix_left is not None
++                        and num_new_tokens > self._MEOW_MIX_SMALL
++                    ):
++                        if self._meow_mix_left <= 0:
++                            break  # the running prompts have this step
++                        num_new_tokens = min(num_new_tokens, self._meow_mix_left)
+ 
+                     # chunked prefill has to be enabled explicitly to allow
+                     # pooling requests to be chunked
+@@ -1835,6 +1965,12 @@ class Scheduler(SchedulerInterface):
+                 num_scheduled_tokens[request_id] = num_new_tokens
+                 token_budget -= num_new_tokens
+                 input_budget -= num_new_tokens + draft_slots
++                if (
++                    self._meow_mix_left is not None
++                    and num_new_tokens > self._MEOW_MIX_SMALL
++                ):
++                    self._meow_mix_left -= num_new_tokens
++                    self._meow_mix_rounds_left = self._meow_mix_rounds
+                 request.status = RequestStatus.RUNNING
+                 request.num_computed_tokens = num_computed_tokens
+                 self._set_kv_fetch_stage(request, None)
+@@ -1878,6 +2014,11 @@ class Scheduler(SchedulerInterface):
+             if step_skipped_async_kv:
+                 self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
+ 
++            if self._meow_mix_paused:
++                self._meow_mix_idle_pauses = (
++                    0 if scheduled_new_reqs else self._meow_mix_idle_pauses + 1
++                )
++
+             # DP prefill balancing: on a step that admitted prefills (release),
+             # record whether it was capacity-bound.
+             if not defer_prefills:

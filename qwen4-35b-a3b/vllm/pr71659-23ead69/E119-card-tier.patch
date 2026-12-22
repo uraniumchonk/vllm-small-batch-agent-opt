@@ -1,0 +1,625 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E119: what an agent used stays on the card for a while
+
+VLLM_MEOW_CARD_TIER=<s> (0 or unset = off; needs --scheduling-policy priority, meant for use with
+VLLM_MEOW_ROOM=1): free blocks that a request with priority 0 let go of in the last s seconds are
+handed out last, at most half of the pool, and batch work is let in only beside them. It waits
+VLLM_MEOW_CARD_WAIT seconds (120) for this at most, all its waits together.
+VLLM_MEOW_CARD_HOLD=0: the order alone. When too much is kept the oldest turn is let go as a
+whole. With E115g the state at the end of an agent's answer is kept in a full pool, too.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E119.
+---
+ vllm/meow_answer.py              |  13 ++-
+ vllm/v1/core/block_pool.py       |   4 +-
+ vllm/v1/core/kv_cache_manager.py |  32 +++++-
+ vllm/v1/core/meow_card_tier.py   | 187 +++++++++++++++++++++++++++++++
+ vllm/v1/core/sched/scheduler.py  | 183 ++++++++++++++++++++++++++++++
+ 5 files changed, 414 insertions(+), 5 deletions(-)
+ create mode 100644 vllm/v1/core/meow_card_tier.py
+
+diff --git a/vllm/meow_answer.py b/vllm/meow_answer.py
+index 777bcbc..094f2df 100644
+--- a/vllm/meow_answer.py
++++ b/vllm/meow_answer.py
+@@ -28,6 +28,7 @@ from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+ if TYPE_CHECKING:
+     from vllm.v1.core.block_pool import BlockPool
+     from vllm.v1.core.kv_cache_utils import KVCacheBlock
++    from vllm.v1.core.meow_card_tier import KeptFreeBlockQueue
+     from vllm.v1.core.single_type_kv_cache_manager import (
+         FullAttentionManager,
+         MambaManager,
+@@ -53,6 +54,10 @@ class AnswerStates:
+         self.unit = unit
+         # These states are a convenience: leave the last blocks to running requests.
+         self.reserve = max(pool.num_gpu_blocks // 8, len(mamba))
++        # E119 (VLLM_MEOW_CARD_TIER), set by the KVCacheManager: not so for priority 0,
++        # whose conversation stays on the card for its next turn: without this state all
++        # of it is loaded again. For the others what is kept that way is not free.
++        self.tier: KeptFreeBlockQueue | None = None
+         # Per request, oldest first: (position, one block per Mamba group). At most
+         # two, and only the last can still be unwritten.
+         self.kept: dict[str, list[tuple[int, list[KVCacheBlock]]]] = {}
+@@ -75,7 +80,13 @@ class AnswerStates:
+             position = (start // self.unit + 1) * self.unit
+             if position > end:
+                 return
+-            if self.pool.get_num_free_blocks() < self.reserve:
++            reserve = self.reserve
++            if self.tier is not None:
++                if request.priority <= 0:
++                    reserve = len(self.mamba)
++                else:
++                    reserve += self.tier.num_kept
++            if self.pool.get_num_free_blocks() < reserve:
+                 self.num_no_room += 1
+                 return
+             kept.append((position, self.pool.get_new_blocks(len(self.mamba))))
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+index 0893e89..f980dd1 100644
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -31,6 +31,7 @@ from vllm.v1.core.kv_cache_utils import (
+     resolve_block_hashes,
+     to_event_extra_keys,
+ )
++from vllm.v1.core.meow_card_tier import make_free_block_queue
+ from vllm.v1.request import Request
+ 
+ logger = init_logger(__name__)
+@@ -151,7 +152,8 @@ class BlockPool:
+         # Free block queue that constructs and manipulates a doubly linked
+         # list of free blocks (including eviction candidates when caching is
+         # enabled).
+-        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
++        # E119 (VLLM_MEOW_CARD_TIER): with what the owner's agents just used at its end.
++        self.free_block_queue = make_free_block_queue(self.blocks)
+ 
+         # Cache for block lookup
+         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 71133a6..9d41d3d 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -16,6 +16,7 @@ from vllm.v1.core.kv_cache_coordinator import (
+ )
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
++from vllm.v1.core.meow_card_tier import KeptFreeBlockQueue
+ from vllm.v1.core.single_type_kv_cache_manager import (
+     CrossAttentionManager,
+     FullAttentionManager,
+@@ -230,6 +231,17 @@ class KVCacheManager:
+                 hash_block_size,
+             )
+ 
++        # E119 (VLLM_MEOW_CARD_TIER, vllm/v1/core/meow_card_tier.py).
++        queue = self.block_pool.free_block_queue
++        self.meow_tier = (
++            queue
++            if isinstance(queue, KeptFreeBlockQueue)
++            and kv_cache_config.hisparse_host_num_blocks is None
++            else None
++        )
++        if self.meow_answer is not None:
++            self.meow_answer.tier = self.meow_tier
++
+         # Watermark: minimum number of KV cache blocks to keep free when
+         # admitting waiting/preempted requests, to avoid frequent preemptions.
+         assert watermark >= 0.0, "watermark must be non-negative"
+@@ -456,6 +468,7 @@ class KVCacheManager:
+         reserved_blocks: int = 0,
+         has_scheduled_reqs: bool = True,
+         skip_zeroing_group_ids: tuple[int, ...] = (),
++        kept_blocks: int = 0,
+     ) -> KVCacheBlocks | None:
+         """Add slots for a request with new tokens to append.
+ 
+@@ -490,6 +503,8 @@ class KVCacheManager:
+                 this step, controls whether watermark is applied.
+             skip_zeroing_group_ids: Groups whose external-token blocks will be
+                 written by an async load and must not be zeroed concurrently.
++            kept_blocks: Number of free blocks that this request cannot have (E119):
++                those kept for the owner's agents.
+ 
+         Blocks layout:
+         ```
+@@ -611,7 +626,7 @@ class KVCacheManager:
+             )
+             required_blocks = num_blocks_to_allocate + watermark_blocks
+             full_sequence_shortfall = (
+-                required_blocks - self.block_pool.get_num_free_blocks()
++                required_blocks - self.block_pool.get_num_free_blocks() + kept_blocks
+             )
+             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
+                 return None
+@@ -650,7 +665,9 @@ class KVCacheManager:
+ 
+         # Keep `reserved_blocks` free for other in-flight sequences, and an
+         # additional watermark of headroom for waiting/preempted admissions.
+-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
++        available_blocks = (
++            self.block_pool.get_num_free_blocks() - reserved_blocks - kept_blocks
++        )
+         required_blocks = num_blocks_to_allocate + watermark_blocks
+         deficit = required_blocks - available_blocks
+         if full_sequence_shortfall > 0:
+@@ -721,6 +738,12 @@ class KVCacheManager:
+ 
+         """
+         kept = self.meow_answer.pop_blocks_for_free(request) if self.meow_answer else ()
++        if self.meow_tier is not None and request.priority <= 0:
++            self.meow_tier.used_by_agent(
++                itertools.chain(
++                    kept, *self.coordinator.get_blocks(request.request_id)
++                )
++            )
+         self.coordinator.free(request)
+         self.block_pool.free_blocks(kept)
+ 
+@@ -757,7 +780,10 @@ class KVCacheManager:
+ 
+         """
+         kept = self.meow_answer.pop_blocks_for_free(request) if self.meow_answer else []
+-        return kept + self.coordinator.pop_blocks_for_free(request)
++        blocks = kept + self.coordinator.pop_blocks_for_free(request)
++        if self.meow_tier is not None and request.priority <= 0:
++            self.meow_tier.used_by_agent(blocks)
++        return blocks
+ 
+     def evict_blocks(self, block_ids: set[int]) -> None:
+         """Evict blocks from the prefix cache by their block IDs.
+diff --git a/vllm/v1/core/meow_card_tier.py b/vllm/v1/core/meow_card_tier.py
+new file mode 100644
+index 0000000..a644c60
+--- /dev/null
++++ b/vllm/v1/core/meow_card_tier.py
+@@ -0,0 +1,187 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""E119 (VLLM_MEOW_CARD_TIER=s, 0 = off): an agent's conversation stays on the card between
++two of its turns.
++
++A free block keeps its content until it is handed out, the one used longest ago first. An
++agent is away for some seconds while its tool runs, all of its blocks are free then, and
++batch work that wants more than the pool takes them. Its next turn has to load everything
++again. With the switch
++- what a request with priority 0 let go of less than s seconds ago is kept: it is handed
++  out only when nothing else is free;
++- a request with a higher number (batch work) is let in only if it fits beside what is
++  kept, and beside the room an agent needs to start when nobody could give it that. It
++  waits VLLM_MEOW_CARD_WAIT seconds for this at most, all its waits together (default 120);
++- one with priority 0 that needs what is kept for another agent asks batch work for its
++  room first (VLLM_MEOW_ROOM).
++At most half of the pool is kept. When there is more, the turn that ended first is let go,
++all of it: a conversation without its end is of no use. Nor is one that lost a block.
++
++The free list has one more part at its end: uncached blocks, those another tier has
++stored, the others by last use, the kept ones by last use. A block whose time is over does
++not move: the border between the last two parts passes it, and from then on it counts as
++used at that moment. So everything stays O(1) per block. Unset: the class of upstream.
++"""
++
++import os
++import time
++from collections.abc import Callable, Iterable
++
++from vllm.logger import init_logger
++from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
++
++logger = init_logger(__name__)
++
++
++def make_free_block_queue(blocks: list[KVCacheBlock]) -> FreeKVCacheBlockQueue:
++    seconds = float(os.environ.get("VLLM_MEOW_CARD_TIER") or 0)
++    if seconds <= 0:
++        return FreeKVCacheBlockQueue(blocks)
++    return KeptFreeBlockQueue(blocks, seconds, len(blocks) // 2)
++
++
++class KeptFreeBlockQueue(FreeKVCacheBlockQueue):
++    def __init__(
++        self,
++        blocks: list[KVCacheBlock],
++        seconds: float,
++        max_kept: int,
++        clock: Callable[[], float] = time.monotonic,
++    ) -> None:
++        super().__init__(blocks)
++        self.seconds = seconds
++        self.max_kept = max_kept
++        self.clock = clock
++        # By block id: until when it is kept. Set when a request that goes first lets go of
++        # it, also while others use it. 0 for a block with other content.
++        self.until = [0.0] * len(blocks)
++        self.is_kept = bytearray(len(blocks))  # it is in the last part of the list
++        self.num_kept = 0
++        self.num_taken = 0  # handed out while they were kept
++        self._kept_head: KVCacheBlock | None = None
++
++    def used_by_agent(self, blocks: Iterable[KVCacheBlock]) -> None:
++        """A request that goes first is about to let go of `blocks`."""
++        until = self.clock() + self.seconds
++        for block in blocks:
++            self.until[block.block_id] = until
++
++    def expire(self, let_go: float = 0.0) -> int:
++        """Move the border past the blocks whose time is over or that are too many, and
++        past those of the turn with this `until`. Returns how many are kept."""
++        block = self._kept_head
++        if block is None:
++            return 0
++        now = self.clock()
++        while block is not None:
++            until = self.until[block.block_id]  # the same for all blocks of a turn
++            if self.num_kept > self.max_kept:
++                let_go = until
++            elif until > now and until != let_go:
++                break
++            self.until[block.block_id] = 0.0
++            self.is_kept[block.block_id] = 0
++            self.num_kept -= 1
++            block = self._after(block)
++        self._kept_head = block
++        return self.num_kept
++
++    def num_kept_of_others(self, hits: Iterable[KVCacheBlock]) -> int:
++        """How many blocks are kept for other conversations than the one that goes on
++        with `hits`. The blocks of one turn have the same `until`."""
++        own = {self.until[block.block_id] for block in hits}
++        num, block = 0, self._kept_head
++        while block is not None:
++            num += self.until[block.block_id] not in own
++            block = self._after(block)
++        return num
++
++    def _after(self, block: KVCacheBlock) -> KVCacheBlock | None:
++        following = block.next_free_block
++        return None if following is self.fake_free_list_tail else following
++
++    def append(self, block: KVCacheBlock) -> None:
++        self.append_n([block])
++
++    def append_n(self, blocks: list[KVCacheBlock]) -> None:
++        if not blocks:
++            return
++        self.expire()
++        until, now = self.until, self.clock()
++        kept = [block for block in blocks if until[block.block_id] > now]
++        if len(kept) < len(blocks):
++            self._append_others(
++                [block for block in blocks if until[block.block_id] <= now]
++                if kept
++                else blocks
++            )
++        if kept:
++            super().append_n(kept)
++            for block in kept:
++                self.is_kept[block.block_id] = 1
++            self.num_kept += len(kept)
++            if self._kept_head is None:
++                self._kept_head = kept[0]
++            self.expire()
++
++    def _append_others(self, blocks: list[KVCacheBlock]) -> None:
++        for block in blocks:
++            self.until[block.block_id] = 0.0
++        head = self._kept_head
++        if head is None:
++            super().append_n(blocks)
++            return
++        prev_block = head.prev_free_block
++        assert prev_block is not None
++        for block in blocks:
++            block.prev_free_block = prev_block
++            prev_block.next_free_block = block
++            prev_block = block
++        prev_block.next_free_block = head
++        head.prev_free_block = prev_block
++        if self._cached_head is head:
++            self._cached_head = blocks[0]
++        self.num_free_blocks += len(blocks)
++
++    def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
++        for block in blocks:
++            self.until[block.block_id] = 0.0
++        super().prepend_n(blocks)
++
++    def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
++        for block in blocks:
++            self.until[block.block_id] = 0.0
++        super().insert_before_cached(blocks)
++
++    def popleft(self) -> KVCacheBlock:
++        return self.popleft_n(1)[0] if self.num_free_blocks else super().popleft()
++
++    def popleft_n(self, n: int) -> list[KVCacheBlock]:
++        num_others = self.num_free_blocks - self.num_kept
++        blocks = super().popleft_n(n)
++        if n > num_others:
++            broken = self.until[blocks[-1].block_id]
++            for block in blocks[num_others:]:
++                self.until[block.block_id] = 0.0
++                self.is_kept[block.block_id] = 0
++            self.num_kept -= n - num_others
++            self.num_taken += n - num_others
++            self._kept_head = self._after(self.fake_free_list_head)
++            self.expire(broken)
++        return blocks
++
++    def remove(self, block: KVCacheBlock) -> None:
++        # `until` stays: another request can use the block for a while.
++        if self.is_kept[block.block_id]:
++            if block is self._kept_head:
++                self._kept_head = self._after(block)
++            self.is_kept[block.block_id] = 0
++            self.num_kept -= 1
++        super().remove(block)
++
++    def reset_cached_head(self) -> None:
++        super().reset_cached_head()
++        self.until = [0.0] * len(self.until)
++        self.is_kept = bytearray(len(self.is_kept))
++        self.num_kept = 0
++        self._kept_head = None
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 6a38ca7..d648fe0 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -49,6 +49,7 @@ from vllm.v1.core.encoder_cache_manager import (
+ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock
++from vllm.v1.core.meow_card_tier import KeptFreeBlockQueue
+ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+ from vllm.v1.core.sched.meow_aside import StandAside
+ from vllm.v1.core.sched.output import (
+@@ -165,6 +166,12 @@ def _meow_running_inblock_cut(
+ class Scheduler(SchedulerInterface):
+     _encoder_cache_epoch: int = 0
+     _meow_aside = StandAside(0.0, 0, 0)  # off, for an object made without __init__
++    _meow_tier: KeptFreeBlockQueue | None = None
++    _MEOW_TIER_GROWTH = 4  # blocks a running request may take while an agent is away
++    # Of each state group: until its prompt is computed and stored, one that starts holds
++    # so many more than its admission counts (1 to 3 were seen, one is in the growth).
++    _MEOW_TIER_STATES = 2
++    _MEOW_TIER_LOOK = 2  # so many requests that wait for kept blocks are looked at
+ 
+     def __init__(
+         self,
+@@ -524,6 +531,33 @@ class Scheduler(SchedulerInterface):
+                 self.cache_config.enable_mamba_shared_prefix_checkpoint
+             ),
+         )
++        # E119 (VLLM_MEOW_CARD_TIER=s, default 0 = off): what a request with priority 0
++        # used in the last s seconds is handed out last, and batch work is let in only
++        # beside it (unless VLLM_MEOW_CARD_HOLD=0).
++        if tier := self.kv_cache_manager.meow_tier:
++            if self.policy != SchedulingPolicy.PRIORITY:
++                raise ValueError(
++                    "VLLM_MEOW_CARD_TIER needs --scheduling-policy priority"
++                )
++            hold = os.environ.get("VLLM_MEOW_CARD_HOLD", "1") != "0"
++            if hold:
++                self._meow_tier = tier
++            self._meow_tier_wait = float(os.environ.get("VLLM_MEOW_CARD_WAIT") or 120)
++            # Batch work that waits for it: since when, and the room there was the last
++            # time it did not fit.
++            self._meow_tier_held: dict[str, tuple[float, int]] = {}
++            # What it had waited before it was let in and gave its room again.
++            self._meow_tier_before: dict[str, float] = {}
++            self._meow_tier_waited, self._meow_tier_longest = 0, 0.0
++            self._meow_tier_start = 0  # blocks an agent took to start its last next turn
++            self._meow_tier_log_at = 0.0
++            logger.info(
++                "E119 card tier: what priority 0 used is kept for %g s, %d blocks at "
++                "most; batch work is let in %s",
++                tier.seconds,
++                tier.max_kept,
++                "only beside it" if hold else "also in its place",
++            )
+         # Mamba managers already account for their speculative state blocks.
+         num_spec_decode_tokens = (
+             1 + self.num_spec_tokens + self.num_lookahead_tokens
+@@ -1508,6 +1542,7 @@ class Scheduler(SchedulerInterface):
+                 else:
+                     step_skipped_waiting.appendleft(request_to_skip)
+ 
++            meow_held: list[int] = []  # E119: the priorities of those held back
+             num_async_kv_loads = 0
+             max_async_kv_loads = (
+                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
+@@ -1547,6 +1582,17 @@ class Scheduler(SchedulerInterface):
+                 request = request_queue.peek_request()
+                 request_id = request.request_id
+ 
++                if self._meow_tier is not None:
++                    if meow_held and (
++                        request.priority > meow_held[-1]
++                        or len(meow_held) == self._MEOW_TIER_LOOK
++                    ):
++                        break
++                    if self._meow_still_held(request):
++                        meow_held.append(request.priority)
++                        skip_request(request_queue)
++                        continue
++
+                 if aside.sits_out(request, is_prompt=True) or (
+                     self._meow_room and self._meow_places_are_kept(request, num_running)
+                 ):
+@@ -1948,6 +1994,12 @@ class Scheduler(SchedulerInterface):
+                         + self._spec_decode_step_blocks
+                     )
+ 
++                kept_blocks = 0
++                if self._meow_tier is not None:
++                    kept_blocks = self._meow_kept_blocks(
++                        request, new_computed_blocks, reserved_blocks
++                    )
++
+                 # Replayed tokens are already counted in the adopted hit; a
+                 # chunk that ends inside the replayed range needs no new slots.
+                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
+@@ -1968,7 +2020,21 @@ class Scheduler(SchedulerInterface):
+                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                     reserved_blocks=reserved_blocks,
+                     has_scheduled_reqs=bool(self.running),
++                    kept_blocks=kept_blocks,
+                 )
++                if self._meow_tier is not None:
++                    self._meow_tier_note(request, new_blocks, kept_blocks)
++                    if (
++                        new_blocks is not None
++                        and request.priority <= 0
++                        and num_new_local_computed_tokens
++                        and not load_kv_async
++                    ):
++                        self._meow_tier_start = sum(
++                            not block.is_null
++                            for group in new_blocks.blocks
++                            for block in group
++                        )
+ 
+                 if new_blocks is None:
+                     # The request cannot be scheduled.
+@@ -1979,6 +2045,11 @@ class Scheduler(SchedulerInterface):
+                         self.encoder_cache_manager.free(request)
+                     if self._meow_room:
+                         self._meow_ask_for_room(request)
++                    if kept_blocks and request.priority > 0:
++                        # E119: a smaller one behind it may fit beside what is kept.
++                        meow_held.append(request.priority)
++                        skip_request(request_queue)
++                        continue
+                     break
+ 
+                 # KVTransfer: the connector uses this info to determine
+@@ -2374,6 +2445,115 @@ class Scheduler(SchedulerInterface):
+         self.waiting.prepend_request(request)
+         self.reset_preempted_req_ids.add(request.request_id)
+ 
++    def _meow_kept_blocks(
++        self, request: Request, hits: KVCacheBlocks, reserved_blocks: int
++    ) -> int:
++        """E119: how many free blocks a request that wants to start cannot have.
++
++        Batch work: those kept for the owner's agents, less the ones it shares with them
++        (`hits`), and what the running requests may need before an agent is back. Only
++        one that runs can give up its room: when none does, also what an agent needs to
++        start. Nothing if the request holds blocks (it was loaded): it has to run first.
++
++        An agent: those kept for another one, while batch work runs.
++        """
++        tier = self._meow_tier
++        assert tier is not None
++        if self._holds_kv_blocks(request):
++            return 0
++        blocks = [block for group in hits.blocks for block in group if not block.is_null]
++        if request.priority <= 0:
++            if tier.expire() and self._meow_room and self._meow_batch_runs():
++                return tier.num_kept_of_others(blocks)
++            return 0
++        if self._meow_has_waited(request):
++            return 0
++        kept = self._meow_not_for_batch()
++        if tier.num_kept:
++            kept -= sum(tier.is_kept[block.block_id] for block in blocks)
++            if not reserved_blocks:
++                kept += self._inflight_prefill_reserved_blocks()
++        return kept
++
++    def _meow_not_for_batch(self) -> int:
++        """E119: see `_meow_kept_blocks`; without what depends on the request."""
++        tier = self._meow_tier
++        assert tier is not None
++        kept = tier.expire()
++        if not kept and not any(r.priority <= 0 for r in self.running):
++            return 0
++        if not (self._meow_room and self._meow_batch_runs()):
++            kept += self._meow_tier_start
++        if tier.num_kept:
++            kept += self._MEOW_TIER_GROWTH * (len(self.running) + 1)
++            managers = self.kv_cache_manager.coordinator.single_type_managers
++            kept += self._MEOW_TIER_STATES * sum(isinstance(m, MambaManager) for m in managers)
++        return kept
++
++    def _meow_batch_runs(self) -> bool:
++        return any(r.priority > 0 for r in self.running)
++
++    def _meow_room_for_batch(self) -> int:
++        return (
++            self.kv_cache_manager.block_pool.get_num_free_blocks()
++            - self._meow_not_for_batch()
++            - self._inflight_prefill_reserved_blocks()
++        )
++
++    def _meow_has_waited(self, request: Request) -> bool:
++        """E119: long enough for what is kept, all its waits together: one that gives its
++        room at every turn of an agent does not start anew each time."""
++        tier, request_id = self._meow_tier, request.request_id
++        assert tier is not None
++        waited = self._meow_tier_before.get(request_id, 0.0)
++        if request_id in self._meow_tier_held:
++            waited += tier.clock() - self._meow_tier_held[request_id][0]
++        return waited >= self._meow_tier_wait
++
++    def _meow_still_held(self, request: Request) -> bool:
++        """E119: it was held back, and there is no more room for it than then: no need to
++        look for its prefix again."""
++        held = self._meow_tier_held.get(request.request_id)
++        return (
++            held is not None
++            and not self._meow_has_waited(request)
++            and self._meow_room_for_batch() <= held[1]
++        )
++
++    def _meow_tier_note(
++        self, request: Request, new_blocks: KVCacheBlocks | None, kept_blocks: int
++    ) -> None:
++        """E119: since when `request` waits for what is kept (also while the agent runs and
++        nothing is). A line in the log, once a minute at most, when something happened."""
++        tier = self._meow_tier
++        assert tier is not None
++        now = tier.clock()
++        if new_blocks is None:
++            if kept_blocks and request.priority > 0:
++                since, _ = self._meow_tier_held.get(request.request_id, (now, 0))
++                room = self._meow_room_for_batch()
++                self._meow_tier_held[request.request_id] = since, room
++        elif (held := self._meow_tier_held.pop(request.request_id, None)) is not None:
++            waited = now - held[0]
++            before = self._meow_tier_before.get(request.request_id, 0.0)
++            self._meow_tier_before[request.request_id] = before + waited
++            self._meow_tier_waited += 1
++            self._meow_tier_longest = max(self._meow_tier_longest, waited)
++        if now - self._meow_tier_log_at >= 60 and (
++            self._meow_tier_waited or tier.num_taken
++        ):
++            self._meow_tier_log_at = now
++            logger.info(
++                "E119 card tier: %d blocks kept now; requests that waited for them: %d, "
++                "the longest %.1f s; blocks taken while they were kept: %d",
++                tier.num_kept,
++                self._meow_tier_waited,
++                self._meow_tier_longest,
++                tier.num_taken,
++            )
++            self._meow_tier_waited, self._meow_tier_longest = 0, 0.0
++            tier.num_taken = 0
++
+     def _meow_ask_for_room(self, request: Request | None) -> None:
+         """E115k: `request` finds no room in the pool; None: the next one that waits
+         finds no place."""
+@@ -3874,6 +4054,9 @@ class Scheduler(SchedulerInterface):
+         self._inflight_prefills.discard(request)
+         self._unreserve_parked(request)
+         self._set_kv_fetch_stage(request, None)
++        if self._meow_tier is not None:  # it can end while it waits
++            self._meow_tier_held.pop(request.request_id, None)
++            self._meow_tier_before.pop(request.request_id, None)
+         if self.kv_cache_manager.meow_answer:
+             self.kv_cache_manager.meow_answer.cache(request)
+         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)

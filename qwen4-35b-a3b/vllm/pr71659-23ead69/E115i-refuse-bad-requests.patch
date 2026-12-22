@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115i: a request with bad parameters fails alone
+
+Each of these ended the engine for everybody:
+- prompt_logprobs of a long prompt: the scores of 1,024 rows needed 486 MiB at once. Now 32 rows
+  at a time;
+- more than 1,024 allowed or biased token ids, more than 127 stop token ids of the caller: the
+  worker holds a fixed number of each. Refused at the door with HTTP 400;
+- a request that the engine core cannot decode: only that request gets the error. An engine that
+  loses a socket thread ends, so that whoever started it sees it;
+- the largest seed with n of 2 or more: the seeds of the other answers stay in 64 bits.
+No switch.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E115i.
+---
+ vllm/sampling_params.py                     | 43 +++++++++++++++++++++
+ vllm/v1/engine/core.py                      | 40 +++++++++++++++++--
+ vllm/v1/engine/parallel_sampling.py         |  5 ++-
+ vllm/v1/worker/gpu/sample/logit_bias.py     | 13 +++++--
+ vllm/v1/worker/gpu/sample/prompt_logprob.py |  5 ++-
+ 5 files changed, 96 insertions(+), 10 deletions(-)
+
+diff --git a/vllm/sampling_params.py b/vllm/sampling_params.py
+index 2d025fe..0828cf2 100644
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -36,6 +36,14 @@ MAX_LOGPROB_TOKEN_IDS = 256
+ """Upper bound on `SamplingParams.logprob_token_ids` list length. Must match
+ the per-request row width allocated by the sampler's `LogprobTokenIdsState`."""
+ 
++MAX_ALLOWED_TOKEN_IDS = 1024
++MAX_LOGIT_BIAS_TOKENS = 1024
++MAX_MIN_TOKENS_STOP_IDS = 128
++"""Upper bounds on `SamplingParams.allowed_token_ids`, on `logit_bias`, and on the
++stop ids that `min_tokens` holds back (the model's own included): the width of the
++rows of the sampler's `LogitBiasState`. A longer list has to end in an error of its
++own request here; in the worker it ends the engine."""
++
+ MAX_STRUCTURED_OUTPUT_JSON_NESTING = 64
+ """Upper bound on nested objects and arrays in a structured-output JSON schema
+ or structural tag. Grammar conversion runs on the API server and its cost grows
+@@ -837,6 +845,25 @@ class SamplingParams(
+                     eos_ids.update(self.stop_token_ids)
+                     self.stop_token_ids = list(eos_ids)
+ 
++        assert self.stop_token_ids is not None
++        max_stop_token_ids = envs.VLLM_MAX_STOP_TOKEN_IDS
++        if len(self.stop_token_ids) > max_stop_token_ids:
++            # The engine core checks these parameters again when it decodes them.
++            raise VLLMValidationError(
++                f"Too many stop_token_ids: {len(self.stop_token_ids)} with the "
++                f"model's own. The max number is {max_stop_token_ids}.",
++                parameter="stop_token_ids",
++                value=len(self.stop_token_ids),
++            )
++        num_stop_ids = len(self._all_stop_token_ids)
++        if self.min_tokens > 0 and num_stop_ids > MAX_MIN_TOKENS_STOP_IDS:
++            raise VLLMValidationError(
++                f"min_tokens holds back at most {MAX_MIN_TOKENS_STOP_IDS} stop "
++                f"token ids, got {num_stop_ids} with the model's own.",
++                parameter="stop_token_ids",
++                value=num_stop_ids,
++            )
++
+     def update_from_tokenizer(self, tokenizer: TokenizerLike) -> None:
+         if not self.bad_words:
+             return
+@@ -1142,6 +1169,14 @@ class SamplingParams(
+                 value=invalid_token_ids,
+             )
+ 
++        if len(self.logit_bias) > MAX_LOGIT_BIAS_TOKENS:
++            raise VLLMValidationError(
++                f"logit_bias has {len(self.logit_bias)} tokens, "
++                f"at most {MAX_LOGIT_BIAS_TOKENS} are supported.",
++                parameter="logit_bias",
++                value=len(self.logit_bias),
++            )
++
+     def _validate_trace_replay(
+         self,
+         model_config: ModelConfig,
+@@ -1228,6 +1263,14 @@ class SamplingParams(
+                 value=invalid_token_ids,
+             )
+ 
++        if len(allowed_token_ids) > MAX_ALLOWED_TOKEN_IDS:
++            raise VLLMValidationError(
++                f"allowed_token_ids has {len(allowed_token_ids)} ids, "
++                f"at most {MAX_ALLOWED_TOKEN_IDS} are supported.",
++                parameter="allowed_token_ids",
++                value=len(allowed_token_ids),
++            )
++
+     def _validate_structured_outputs(
+         self,
+         model_config: ModelConfig,
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 11c7dd8..f61a9d3 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1494,8 +1494,9 @@ class EngineCoreProc(EngineCore):
+             # Threads handle Socket <-> Queues and core_busy_loop uses Queue.
+             ready_event = threading.Event()
+             input_thread = threading.Thread(
+-                target=self.process_input_sockets,
++                target=self._run_socket_thread,
+                 args=(
++                    self.process_input_sockets,
+                     addresses.inputs,
+                     addresses.coordinator_input,
+                     identity,
+@@ -1506,8 +1507,9 @@ class EngineCoreProc(EngineCore):
+             input_thread.start()
+ 
+             self.output_thread = threading.Thread(
+-                target=self.process_output_sockets,
++                target=self._run_socket_thread,
+                 args=(
++                    self.process_output_sockets,
+                     addresses.outputs,
+                     addresses.coordinator_output,
+                     self.engine_index,
+@@ -2290,6 +2292,15 @@ class EngineCoreProc(EngineCore):
+             device_type=self.vllm_config.device_config.device_type,
+         )
+ 
++    def _run_socket_thread(self, target: Callable[..., None], *args: Any) -> None:
++        """An engine without one of its socket threads looks healthy and answers nobody.
++        So it ends with the thread, which its owner sees."""
++        try:
++            target(*args)
++        except Exception:
++            logger.exception("The thread of %s died", target.__name__)
++            self.input_queue.put_nowait((EngineCoreRequestType.EXECUTOR_FAILED, b""))
++
+     def process_input_sockets(
+         self,
+         input_addresses: list[str],
+@@ -2360,7 +2371,13 @@ class EngineCoreProc(EngineCore):
+                     # Deserialize the request data.
+                     request: Any
+                     if request_type == EngineCoreRequestType.ADD:
+-                        req: EngineCoreRequest = add_request_decoder.decode(data_frames)
++                        try:
++                            req: EngineCoreRequest = add_request_decoder.decode(
++                                data_frames
++                            )
++                        except Exception as e:
++                            self._handle_unreadable_request(data_frames[0], e)
++                            continue
+                         try:
+                             request = self.preprocess_add_request(req)
+                         except MultiModalCacheMissError as e:
+@@ -2516,6 +2533,23 @@ class EngineCoreProc(EngineCore):
+             socket.send_multipart(buffers[1:], copy=False)
+         return tracker
+ 
++    def _handle_unreadable_request(self, frame: zmq.Frame, error: Exception) -> None:
++        """Answer a request that cannot be decoded (its parameters are checked again
++        there). Were the error to end the input socket thread, the engine would look
++        healthy and never get another request."""
++        fields = msgspec.msgpack.decode(frame.buffer, ext_hook=lambda code, data: None)
++        names = EngineCoreRequest.__struct_fields__
++        request_id = fields[names.index("request_id")]
++        at = names.index("client_index")
++        client_index = fields[at] if at < len(fields) else 0
++        logger.error("Request %s cannot be decoded: %s", request_id, error)
++        self._send_finish_outputs_to_client(
++            [request_id],
++            client_index,
++            FinishReason.ERROR,
++            RequestError(code="validation_error", message=str(error)),
++        )
++
+     def _handle_request_preproc_error(self, request: EngineCoreRequest) -> None:
+         """Log and return a request-scoped error response for exceptions raised
+         from the add request preprocessing in the input socket processing thread.
+diff --git a/vllm/v1/engine/parallel_sampling.py b/vllm/v1/engine/parallel_sampling.py
+index 580a621..62ac18c 100644
+--- a/vllm/v1/engine/parallel_sampling.py
++++ b/vllm/v1/engine/parallel_sampling.py
+@@ -85,8 +85,9 @@ class ParentRequest:
+             # Cache child sampling_params for later reuse
+             self.cached_child_sampling_params = child_sampling_params
+         else:
+-            # Each child gets a clone with a unique seed
+-            child_sampling_params.seed = seed + index
++            # Each child gets a clone with a unique seed. The worker keeps it in 64
++            # bits, and a seed that does not fit there would end the engine.
++            child_sampling_params.seed = (seed + index + 2**63) % 2**64 - 2**63
+         return child_sampling_params
+ 
+     def get_child_info(self, index: int) -> tuple[str, SamplingParams]:
+diff --git a/vllm/v1/worker/gpu/sample/logit_bias.py b/vllm/v1/worker/gpu/sample/logit_bias.py
+index 53e2080..6932c6b 100644
+--- a/vllm/v1/worker/gpu/sample/logit_bias.py
++++ b/vllm/v1/worker/gpu/sample/logit_bias.py
+@@ -5,7 +5,12 @@ from typing import TYPE_CHECKING
+ import numpy as np
+ import torch
+ 
+-from vllm.sampling_params import SamplingParams
++from vllm.sampling_params import (
++    MAX_ALLOWED_TOKEN_IDS,
++    MAX_LOGIT_BIAS_TOKENS,
++    MAX_MIN_TOKENS_STOP_IDS,
++    SamplingParams,
++)
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
+ from vllm.v1.worker.gpu.sample.logits_processor.interface import (
+@@ -17,9 +22,9 @@ from vllm.v1.worker.gpu.sample.logits_processor.interface import (
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+ 
+-MAX_NUM_ALLOWED_TOKEN_IDS = 1024
+-MAX_NUM_LOGIT_BIAS_TOKENS = 1024
+-MAX_NUM_STOP_TOKEN_IDS = 128
++MAX_NUM_ALLOWED_TOKEN_IDS = MAX_ALLOWED_TOKEN_IDS
++MAX_NUM_LOGIT_BIAS_TOKENS = MAX_LOGIT_BIAS_TOKENS
++MAX_NUM_STOP_TOKEN_IDS = MAX_MIN_TOKENS_STOP_IDS
+ 
+ 
+ class LogitBiasState(LogitsProcessor):
+diff --git a/vllm/v1/worker/gpu/sample/prompt_logprob.py b/vllm/v1/worker/gpu/sample/prompt_logprob.py
+index 2a208f4..101640f 100644
+--- a/vllm/v1/worker/gpu/sample/prompt_logprob.py
++++ b/vllm/v1/worker/gpu/sample/prompt_logprob.py
+@@ -17,7 +17,10 @@ from vllm.v1.worker.gpu.sample.logprob import (
+     compute_topk_scores,
+ )
+ 
+-CHUNK_SIZE = 1024
++# E115i: 32 rows, not 1024. The rows of all ranks come together at once, and at a 249k
++# vocab 1024 of them are 486 MiB: more than a card with a full KV pool has left, so one
++# such request ended the engine (2026-12-22 14:19).
++CHUNK_SIZE = 32
+ # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
+ # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
+ TOPK_MAX_ELEMENTS = 64 << 20

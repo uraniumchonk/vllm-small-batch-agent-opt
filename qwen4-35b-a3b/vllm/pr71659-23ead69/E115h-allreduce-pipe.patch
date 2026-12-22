@@ -1,0 +1,670 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115h: sums between the two cards run in pieces beside the
+ layer's last mix
+
+VLLM_MEOW_AR_PIPE=<rows> (0 or unset = off, not imported): in eager steps of at least that many
+rows the TP2 all-reduce crosses in pieces on the copy engine, and the hyper-connection that
+consumes it works on the pieces that have landed. Same bits as the uncut sum of the same pieces.
+Research code: measured on two cards and left off.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E115h.
+---
+ .../device_communicators/cuda_communicator.py |   9 +
+ vllm/model_executor/layers/meow_ar_pipe.cu    | 144 +++++++++
+ vllm/model_executor/layers/meow_ar_pipe.py    | 294 ++++++++++++++++++
+ .../qwen4_exp/nvidia/hyperconnection.py       |  19 ++
+ vllm/models/qwen4_exp/nvidia/model.py         |  41 ++-
+ vllm/models/qwen4_exp/nvidia/ops/hc.py        |   7 +-
+ 6 files changed, 501 insertions(+), 13 deletions(-)
+ create mode 100644 vllm/model_executor/layers/meow_ar_pipe.cu
+ create mode 100644 vllm/model_executor/layers/meow_ar_pipe.py
+
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 1d93897..3b79868 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
+ 
+ import torch
+ from torch.distributed import ProcessGroup
+@@ -27,6 +28,12 @@ from .base_device_communicator import DeviceCommunicatorBase
+ 
+ logger = init_logger(__name__)
+ 
++# meow E115h (VLLM_MEOW_AR_PIPE=<rows>): the TP2 all-reduce of large steps over the copy engine (meow_ar_pipe.py).
++if int(os.environ.get("VLLM_MEOW_AR_PIPE", "0") or 0) > 0:
++    from vllm.model_executor.layers import meow_ar_pipe as _meow_pipe
++else:
++    _meow_pipe = None
++
+ # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
+ # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
+ NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
+@@ -397,6 +404,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
+ 
+     def all_reduce(self, input_):
++        if _meow_pipe is not None and self.world_size == 2 and _meow_pipe.active(input_):
++            return _meow_pipe.all_reduce(input_)
+         fi_ar_comm = self.fi_ar_comm
+         use_fi_ar = (
+             fi_ar_comm is not None
+diff --git a/vllm/model_executor/layers/meow_ar_pipe.cu b/vllm/model_executor/layers/meow_ar_pipe.cu
+new file mode 100644
+index 0000000..b7c100a
+--- /dev/null
++++ b/vllm/model_executor/layers/meow_ar_pipe.cu
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: Apache-2.0
++// meow E115h: transport of the piped TP2 all-reduce (meow_ar_pipe.py). Built at run time by meow_ar_pipe.py (nvcc).
++//
++// A block's partial output is pushed into the peer's slab by the copy engine in row chunks, on its own stream, while
++// the consumer works on the main stream chunk by chunk. Readiness is a counter per chunk index in the receiver's own
++// memory: after the copy of chunk c has completed (event), a one-thread kernel on a third stream stores the exchange
++// number there (membar.sys + volatile store, the release pattern of FlashInfer's pcie_ipc_common.cuh on sm < 70 PTX);
++// the receiver's main stream runs a one-thread kernel that spins on it. The waiter holds one thread, so the publisher
++// of the same card always finds room: a consumer that spun on every block could fill the card and never let it run.
++//
++// Two stages of the slab alternate. A rank writes stage s again at exchange n + 2, which its main stream reaches only
++// after it has consumed the peer's exchange n + 1, which the peer produced after it had consumed exchange n.
++#include <cuda_runtime.h>
++
++#include <cstdint>
++#include <new>
++
++namespace {
++
++constexpr int KMAX = 16;
++constexpr int FLAG_WORDS = 32;  // int32 per flag: one 128-byte line
++
++__global__ void meow_pipe_publish(uint32_t* peer_flag, uint32_t v) {
++  asm volatile("membar.sys;\n st.volatile.global.u32 [%0], %1;" : : "l"(peer_flag), "r"(v));
++}
++
++// A peer that never sends stops the process: the rest of the step is queued behind this kernel and would be computed
++// from old rows. err is mapped host memory and tells the host why.
++__global__ void meow_pipe_wait(const uint32_t* flag, uint32_t v, uint32_t* err, int64_t spin_max) {
++  uint32_t seen;
++  int64_t n = 0;
++  do {
++    asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(seen) : "l"(flag));
++    if (static_cast<int32_t>(seen - v) >= 0) break;
++  } while (++n < spin_max);
++  asm volatile("membar.sys;" : : : "memory");
++  if (static_cast<int32_t>(seen - v) < 0) {
++    asm volatile("st.volatile.global.u32 [%0], %1;\n membar.sys;\n trap;" : : "l"(err), "r"(v));
++  }
++}
++
++struct Pipe {
++  char* local;
++  char* peer;
++  int64_t cap;  // bytes per stage
++  uint32_t* local_flags;
++  uint32_t* peer_flags;
++  uint32_t* err;
++  int64_t spin_max;
++  cudaStream_t copy;
++  cudaStream_t flag;
++  cudaEvent_t ready;
++  cudaEvent_t copied[KMAX];
++  cudaEvent_t sent;
++  uint32_t seq;
++};
++
++#define CK(expr)                        \
++  do {                                  \
++    const cudaError_t e_ = (expr);      \
++    if (e_ != cudaSuccess) return -100 - static_cast<int>(e_); \
++  } while (0)
++
++}  // namespace
++
++extern "C" {
++
++int meow_pipe_kmax() { return KMAX; }
++// bytes of the shared slab for a stage of `cap` bytes
++int64_t meow_pipe_slab(int64_t cap) { return 2 * cap + KMAX * FLAG_WORDS * 4; }
++
++// The two side streams get the highest priority: its own hardware queues, and a publish starts while large kernels run.
++void* meow_pipe_new(void* local, void* peer, int64_t cap, int64_t spin_max) {
++  Pipe* p = new (std::nothrow) Pipe();
++  if (p == nullptr) return nullptr;
++  p->local = static_cast<char*>(local);
++  p->peer = static_cast<char*>(peer);
++  p->cap = cap;
++  p->local_flags = reinterpret_cast<uint32_t*>(p->local + 2 * cap);
++  p->peer_flags = reinterpret_cast<uint32_t*>(p->peer + 2 * cap);
++  p->spin_max = spin_max;
++  p->seq = 0;
++  bool ok = cudaHostAlloc(reinterpret_cast<void**>(&p->err), 128, cudaHostAllocMapped) == cudaSuccess;
++  if (ok) *p->err = 0;
++  int least = 0, greatest = 0;
++  ok = ok && cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess;
++  ok = ok && cudaStreamCreateWithPriority(&p->copy, cudaStreamNonBlocking, greatest) == cudaSuccess;
++  ok = ok && cudaStreamCreateWithPriority(&p->flag, cudaStreamNonBlocking, greatest) == cudaSuccess;
++  ok = ok && cudaEventCreateWithFlags(&p->ready, cudaEventDisableTiming) == cudaSuccess;
++  ok = ok && cudaEventCreateWithFlags(&p->sent, cudaEventDisableTiming) == cudaSuccess;
++  for (int i = 0; i < KMAX; ++i) ok = ok && cudaEventCreateWithFlags(&p->copied[i], cudaEventDisableTiming) == cudaSuccess;
++  if (!ok) {
++    delete p;
++    return nullptr;
++  }
++  return p;
++}
++
++// Push k chunks (bytes[c] each, back to back from src) once the work queued on `main` has produced them.
++// Returns the stage they land in at the peer, which is also the stage of the peer's chunks here; < 0 on an error.
++int meow_pipe_start(void* h, const void* src, const int64_t* bytes, int k, void* main_stream) {
++  Pipe* p = static_cast<Pipe*>(h);
++  if (k < 1 || k > KMAX) return -1;
++  if (*static_cast<volatile uint32_t*>(p->err) != 0) return -2;
++  const uint32_t seq = ++p->seq;
++  const int stage = static_cast<int>(seq & 1u);
++  const char* s = static_cast<const char*>(src);
++  char* d = p->peer + stage * p->cap;
++  int64_t off = 0;
++  CK(cudaEventRecord(p->ready, static_cast<cudaStream_t>(main_stream)));
++  CK(cudaStreamWaitEvent(p->copy, p->ready, 0));
++  for (int c = 0; c < k; ++c) {
++    if (off + bytes[c] > p->cap) return -3;
++    CK(cudaMemcpyAsync(d + off, s + off, bytes[c], cudaMemcpyDeviceToDevice, p->copy));
++    CK(cudaEventRecord(p->copied[c], p->copy));
++    CK(cudaStreamWaitEvent(p->flag, p->copied[c], 0));
++    meow_pipe_publish<<<1, 1, 0, p->flag>>>(p->peer_flags + c * FLAG_WORDS, seq);
++    CK(cudaPeekAtLastError());
++    off += bytes[c];
++  }
++  CK(cudaEventRecord(p->sent, p->flag));
++  return stage;
++}
++
++// `main` waits until the peer's chunk c of the exchange started last has landed.
++int meow_pipe_wait_chunk(void* h, int c, void* main_stream) {
++  Pipe* p = static_cast<Pipe*>(h);
++  meow_pipe_wait<<<1, 1, 0, static_cast<cudaStream_t>(main_stream)>>>(p->local_flags + c * FLAG_WORDS, p->seq, p->err,
++                                                                      p->spin_max);
++  CK(cudaPeekAtLastError());
++  return 0;
++}
++
++// `main` waits until this rank's own copies have left the source, so its memory may be reused by later work on `main`,
++// and until the last flag is out: later kernels that fill the card and wait for the peer would not let it run.
++int meow_pipe_end(void* h, void* main_stream) {
++  Pipe* p = static_cast<Pipe*>(h);
++  CK(cudaStreamWaitEvent(static_cast<cudaStream_t>(main_stream), p->sent, 0));
++  return 0;
++}
++
++unsigned meow_pipe_err(void* h) { return *static_cast<volatile uint32_t*>(static_cast<Pipe*>(h)->err); }
++
++}  // extern "C"
+diff --git a/vllm/model_executor/layers/meow_ar_pipe.py b/vllm/model_executor/layers/meow_ar_pipe.py
+new file mode 100644
+index 0000000..60065e6
+--- /dev/null
++++ b/vllm/model_executor/layers/meow_ar_pipe.py
+@@ -0,0 +1,294 @@
++# SPDX-License-Identifier: Apache-2.0
++"""meow E115h: the TP2 all-reduce of a large prompt step, piped into the hyper-connection that consumes it (Qwen4Exp).
++
++A block output (attention out_proj / o_proj, MoE) of M rows is a partial sum on each rank. FlashInfer's PCIe IPC
++all-reduce, the fast one here (25 GB/s), is prepared up to 512 rows; above that vLLM falls back to its own custom
++all-reduce and NCCL, and the card does nothing else while the rows cross. Here the rows cross in chunks on the copy
++engine (meow_ar_pipe.cu) while the main stream runs combine + RMSNorm, the low-rank gate and the gated mean on the
++chunks that have landed: only the first chunk is waited for. The sum is taken inside the combine kernel, in bf16 with
++one rounding, as every all-reduce backend does for two ranks.
++
++Switches (read at import):
++  VLLM_MEOW_AR_PIPE=<rows>        on: the all-reduce of eager steps of at least <rows> rows (0 or unset: off)
++  VLLM_MEOW_AR_PIPE_HC=<rows>     from <rows> rows on it is piped into the hyper-connection (default 1536; 0: never)
++  VLLM_MEOW_AR_PIPE_CHUNK=<rows>  most rows per chunk, default 1088
++
++Both ranks run the same steps, so they start the same exchanges in the same order; setup() is collective.
++"""
++
++from __future__ import annotations
++
++import ctypes
++import os
++import threading
++from pathlib import Path
++
++import torch
++
++from vllm import meow_tune
++from vllm.logger import init_logger
++from vllm.model_executor.layers.meow_ar_combine import _bf16_add, as_tensor
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++
++MIN_ROWS = int(os.environ.get("VLLM_MEOW_AR_PIPE", "0") or 0)
++ON = MIN_ROWS > 0
++CHUNK = max(64, int(os.environ.get("VLLM_MEOW_AR_PIPE_CHUNK", "1088")))
++HC_ROWS = int(os.environ.get("VLLM_MEOW_AR_PIPE_HC", "1536") or 0)
++HC_DIM = 2048
++HC = 4
++ALIGN = 64  # rows; chunk sizes are multiples of it
++SPIN_MAX = 1 << 29  # about 80 s of polling for the other rank's rows, then the process ends (CUDA launch failure)
++
++_SRC = Path(__file__).with_name("meow_ar_pipe.cu")
++_FLAGS = ["-O3", "-std=c++17", "-arch=sm_86", "-shared", "-Xcompiler", "-fPIC", "-cudart", "shared"]
++_lock = threading.Lock()
++_lib: ctypes.CDLL | None = None
++_ws: dict[int, dict] = {}  # device index -> handle, local tensor, rows
++
++
++def _build() -> str:
++    import fcntl
++    import hashlib
++    import subprocess
++
++    from vllm.model_executor.layers.fused_moe.meow_moefuse import _cache_dir, _find_nvcc
++
++    nvcc = _find_nvcc()
++    key = hashlib.sha256(_SRC.read_bytes() + " ".join([*_FLAGS, nvcc]).encode()).hexdigest()[:16]
++    cache = _cache_dir().with_name("meow_ar_pipe")
++    cache.mkdir(parents=True, exist_ok=True)
++    so = cache / f"meow_ar_pipe_{key}.so"
++    if so.is_file():
++        return str(so)
++    with open(cache / ".lock", "w") as lk:
++        fcntl.flock(lk, fcntl.LOCK_EX)
++        if not so.is_file():
++            tmp = cache / f".meow_ar_pipe_{key}.{os.getpid()}.so"
++            res = subprocess.run([nvcc, *_FLAGS, "-o", str(tmp), str(_SRC)], capture_output=True, text=True)
++            if res.returncode != 0:
++                raise RuntimeError(f"meow E115 AR pipe: nvcc failed:\n{res.stderr[-4000:]}")
++            os.replace(tmp, so)
++    return str(so)
++
++
++def _load() -> ctypes.CDLL:
++    global _lib
++    with _lock:
++        if _lib is None:
++            lib = ctypes.CDLL(_build())
++            v, i, q = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
++            for name, res, args in (
++                ("meow_pipe_kmax", i, []), ("meow_pipe_slab", q, [q]), ("meow_pipe_new", v, [v, v, q, q]),
++                ("meow_pipe_start", i, [v, v, ctypes.POINTER(q), i, v]), ("meow_pipe_wait_chunk", i, [v, i, v]),
++                ("meow_pipe_end", i, [v, v]), ("meow_pipe_err", ctypes.c_uint, [v]),
++            ):
++                f = getattr(lib, name)
++                f.restype, f.argtypes = res, args
++            _lib = lib
++    return _lib
++
++
++_plans: dict[tuple[int, int], tuple[tuple[int, ...], ctypes.Array]] = {}
++
++
++def plan(m: int, chunk: int | None = None) -> tuple[tuple[int, ...], ctypes.Array]:
++    """Row counts of the chunks of an M-row exchange (a function of M only: both ranks cut alike) and their bytes."""
++    chunk = chunk or CHUNK
++    hit = _plans.get((m, chunk))
++    if hit is None:
++        k = min(16, -(-m // chunk))
++        size = -(-m // (k * ALIGN)) * ALIGN
++        rows = [size] * (m // size) + ([m % size] if m % size else [])
++        hit = _plans[(m, chunk)] = (tuple(rows), (ctypes.c_int64 * len(rows))(*(r * HC_DIM * 2 for r in rows)))
++    return hit
++
++
++def retune() -> None:
++    """Tests only (VLLM_MEOW_TUNE): new thresholds between two steps of a running engine, on both ranks alike."""
++    global MIN_ROWS, HC_ROWS, CHUNK
++    now = tuple(meow_tune.tuned(k, d) for k, d in (("ar_pipe", MIN_ROWS), ("ar_pipe_hc", HC_ROWS), ("ar_pipe_chunk", CHUNK)))
++    if now != (MIN_ROWS, HC_ROWS, CHUNK):
++        MIN_ROWS, HC_ROWS, CHUNK = now
++        logger.info("E115 AR pipe: steps from %d rows, piped from %d, chunks of up to %d rows", *now)
++
++
++def active(x: torch.Tensor, min_rows: int = 0) -> bool:
++    """Whether the TP all-reduce of `x` goes through the pipe: [M, 2048] bf16 of a large eager step."""
++    ws = _ws.get(x.device.index)
++    return (
++        ws is not None
++        and x.dim() == 2
++        and max(MIN_ROWS, min_rows) <= x.shape[0] <= ws["rows"]
++        and x.shape[1] == HC_DIM
++        and x.dtype == torch.bfloat16
++        and not torch.cuda.is_current_stream_capturing()
++    )
++
++
++def piped(x: torch.Tensor) -> bool:
++    """Whether a block output shaped like `x` is handed to combine_and_mix with its all-reduce still due."""
++    return HC_ROWS > 0 and active(x, HC_ROWS)
++
++
++@triton.jit
++def _combine_norm_recv_kernel(
++    part_ptr, recv_ptr, res_ptr, inj_ptr, w_ptr, out_ptr, y_ptr,
++    stride_part, stride_recv, stride_res, stride_inj, stride_out, stride_y,
++    HC_DIM: tl.constexpr, HC: tl.constexpr, W_SHARED: tl.constexpr, EPS: tl.constexpr, BLOCK_SIZE: tl.constexpr,
++):
++    """_hc_combine_norm_kernel (ops/hc.py) with the block output given as this rank's partial and the peer's."""
++    HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
++    NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK_SIZE)
++    NUM_TILES_PAD: tl.constexpr = triton.next_power_of_2(NUM_TILES)
++    pid = tl.program_id(0)
++    row = (pid // HC).to(tl.int64)
++    stream = pid % HC
++    offs_hc = tl.arange(0, HC_PAD)
++    mask_hc = offs_hc < HC
++    tile_ids = tl.arange(0, NUM_TILES_PAD)
++    offs_inner = tile_ids[:, None] * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
++    mask_inner = offs_inner < HC_DIM
++    offs = stream * HC_DIM + offs_inner
++    w_offs = offs_inner if W_SHARED else offs
++
++    res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
++    if inj_ptr is not None:
++        inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
++    part = tl.load(part_ptr + row * stride_part + offs_inner, mask_inner, other=0.0)
++    recv = tl.load(recv_ptr + row * stride_recv + offs_inner, mask_inner, other=0.0)
++    block = _bf16_add(part, recv)
++    if inj_ptr is not None:
++        inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
++        block = block.to(tl.float32) * tl.sum(tl.where(offs_hc == stream, inj, 0.0))
++    out = (res.to(tl.float32) + block.to(tl.float32)).to(out_ptr.dtype.element_ty)
++    if inj_ptr is None:
++        w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
++    tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
++    out = out.to(tl.float32)
++    sum_sq = tl.sum(tl.sum(out * out, axis=1), axis=0)
++    rrms = tl.rsqrt(sum_sq / HC_DIM + EPS)
++    if inj_ptr is not None:
++        w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
++    y = out * rrms
++    y += y * w.to(tl.float32)
++    tl.store(y_ptr + row * stride_y + offs, y, mask_inner)
++
++
++def _ok(code: int) -> int:
++    if code < 0:
++        raise RuntimeError(f"meow E115 AR pipe: exchange failed ({code}; -2 = the other rank never sent)")
++    return code
++
++
++def _start(part: torch.Tensor, nbytes: ctypes.Array, ws: dict, main: int) -> torch.Tensor:
++    return ws["recv"][_ok(_lib.meow_pipe_start(ws["h"], part.data_ptr(), nbytes, len(nbytes), main))]
++
++
++def all_reduce(part: torch.Tensor, chunk: int | None = None) -> torch.Tensor:
++    """part + the peer's part, the consumer waiting for all of it (the chunks still let the sums overlap the copies)."""
++    ws = _ws[part.device.index]
++    part = part if part.is_contiguous() else part.contiguous()
++    rows, nbytes = plan(part.shape[0], chunk)
++    main = torch.cuda.current_stream().cuda_stream
++    recv = _start(part, nbytes, ws, main)
++    out = torch.empty_like(part)
++    a = 0
++    for c, n in enumerate(rows):
++        b = a + n
++        _ok(_lib.meow_pipe_wait_chunk(ws["h"], c, main))
++        torch.add(part[a:b], recv[a:b], out=out[a:b])
++        a = b
++    _ok(_lib.meow_pipe_end(ws["h"], main))
++    return out
++
++
++def combine_and_mix(
++    part: torch.Tensor,
++    residual: torch.Tensor,
++    injection: torch.Tensor | None,
++    norm_weight: torch.Tensor,
++    eps: float,
++    w_down: torch.Tensor,
++    w_up: torch.Tensor,
++    lowrank: int,
++    has_injection: bool,
++    chunk: int | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
++    """GatedResidual.combine_and_mix on a block output whose all-reduce is still due, chunk by chunk as it lands.
++
++    Returns (new multi-stream state, next block input, its injection logits)."""
++    from vllm.models.qwen4_exp.nvidia.ops.hc import hc_gate_mix, hc_silu
++
++    ws = _ws[part.device.index]
++    part = part if part.is_contiguous() else part.contiguous()
++    m = part.shape[0]
++    rows, nbytes = plan(m, chunk)
++    main = torch.cuda.current_stream().cuda_stream
++    recv = _start(part, nbytes, ws, main)
++    out = residual.new_empty(residual.shape)
++    x = part.new_empty((m, HC_DIM))
++    down = part.new_empty((m, w_down.shape[0]))
++    wd, wu = w_down.t(), w_up.t()
++    shared = norm_weight.numel() == HC_DIM
++    s_inj = injection.stride(0) if injection is not None else 0
++    a = 0
++    for c, n in enumerate(rows):
++        b = a + n
++        xn = residual.new_empty((n, HC * HC_DIM))
++        _ok(_lib.meow_pipe_wait_chunk(ws["h"], c, main))
++        _combine_norm_recv_kernel[(n * HC,)](
++            part[a:b], recv[a:b], residual[a:b], injection[a:b] if injection is not None else None, norm_weight,
++            out[a:b], xn, HC_DIM, HC_DIM, residual.stride(0), s_inj, HC * HC_DIM, HC * HC_DIM,
++            HC_DIM=HC_DIM, HC=HC, W_SHARED=shared, EPS=eps, BLOCK_SIZE=512)
++        d = down[a:b]
++        torch.mm(xn, wd, out=d)
++        low = hc_silu(d[:, :lowrank], HC)
++        hc_gate_mix(xn, torch.mm(low, wu), HC, out=x[a:b])
++        a = b
++    _ok(_lib.meow_pipe_end(ws["h"], main))
++    return out, x, down[:, lowrank:lowrank + HC] if has_injection else None
++
++
++def setup(group, device: torch.device, rank: int, world_size: int, max_rows: int) -> bool:
++    """Collective over `group` (the CPU group of the TP ranks): shares the slabs and checks a few exchanges."""
++    if device.index in _ws:
++        return True
++    if world_size != 2 or max_rows < MIN_ROWS:
++        return False
++    import torch.distributed as dist
++
++    from vllm.distributed.device_communicators.custom_all_reduce import CustomAllreduce
++
++    lib = _load()
++    cap = max_rows * HC_DIM * 2
++    slab = lib.meow_pipe_slab(cap)
++    ptrs = CustomAllreduce.create_shared_buffer(slab, group=group)
++    local = as_tensor(ptrs[rank], slab // 2, device)
++    local.zero_()
++    torch.cuda.synchronize(device)
++    dist.barrier(group=group)
++    h = lib.meow_pipe_new(ptrs[rank], ptrs[1 - rank], cap, SPIN_MAX)
++    ok = bool(h)
++    if ok:
++        _ws[device.index] = {"h": h, "ptrs": ptrs, "slab": local, "rows": max_rows,
++                             "recv": [local[s * cap // 2:(s + 1) * cap // 2].view(max_rows, HC_DIM) for s in (0, 1)]}
++    flags = [None, None]
++    dist.all_gather_object(flags, ok, group=group)
++    if all(flags):
++        g = torch.Generator(device="cpu").manual_seed(115)
++        for m in (MIN_ROWS, max_rows, max(MIN_ROWS, max_rows // 2 + 1), MIN_ROWS):
++            parts = [torch.randn(m, HC_DIM, generator=g).to(torch.bfloat16) for _ in range(2)]
++            got = all_reduce(parts[rank].to(device))
++            ok = ok and torch.equal(got, parts[0].to(device) + parts[1].to(device))
++        torch.cuda.synchronize(device)
++        ok = ok and lib.meow_pipe_err(h) == 0
++        dist.all_gather_object(flags, bool(ok), group=group)
++    if not all(flags):
++        logger.warning("E115 AR pipe: setup check failed on a rank (%s); large steps keep the other all-reduces", flags)
++        _ws.pop(device.index, None)
++        return False
++    logger.info("E115 AR pipe on: rank %d, steps of %d to %d rows, piped into the hyper-connection from %d rows, "
++                "chunks of up to %d rows, slab %d MiB", rank, MIN_ROWS, max_rows, HC_ROWS, CHUNK, slab >> 20)
++    return True
+diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+index 856121b..b06f284 100644
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -76,6 +76,12 @@ if os.environ.get("VLLM_MEOW_AR_COMBINE", "0") == "1":
+ else:
+     _meow_arc = None
+ 
++# meow E115h: VLLM_MEOW_AR_PIPE=<rows> does the same for large eager steps, chunk by chunk (meow_ar_pipe.py).
++if int(os.environ.get("VLLM_MEOW_AR_PIPE", "0") or 0) > 0:
++    from vllm.model_executor.layers import meow_ar_pipe as _meow_pipe
++else:
++    _meow_pipe = None
++
+ # ---------------------------------------------------------------------------
+ # Gated-residual variant
+ # ---------------------------------------------------------------------------
+@@ -324,6 +330,19 @@ class GatedResidual(nn.Module):
+         module's input RMSNorm. A missing injection applies the block output
+         to every stream with unit weight.
+         """
++        if partial and _meow_pipe is not None and _meow_pipe.piped(prev_block_output):  # E115h
++            down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
++            return _meow_pipe.combine_and_mix(
++                prev_block_output,
++                hidden_states,
++                prev_injection,
++                self.hc_norm.weight,
++                self.config.rms_norm_eps,
++                down.weight,
++                self.input_mix_weight_up.weight,
++                self.hc_lowrank,
++                self.use_combine,
++            )
+         if partial:  # E105: prev_block_output is this rank's partial sum (all-reduce deferred)
+             assert _meow_arc is not None and isinstance(prev_block_output, torch.Tensor)
+             part = prev_block_output if prev_block_output.stride(-1) == 1 else prev_block_output.contiguous()
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index ef2a7e2..d46d143 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -121,10 +121,17 @@ if os.environ.get("VLLM_MEOW_AR_COMBINE", "0") == "1":
+     from vllm.model_executor.layers import meow_ar_combine as _meow_arc
+ else:
+     _meow_arc = None
++# meow E115h: VLLM_MEOW_AR_PIPE=<rows> does so for large eager steps: the rows cross in chunks on the copy engine while
++# the combine works on those that have landed (meow_ar_pipe.py). Unset: not imported.
++if int(os.environ.get("VLLM_MEOW_AR_PIPE", "0") or 0) > 0:
++    from vllm.model_executor.layers import meow_ar_pipe as _meow_pipe
++else:
++    _meow_pipe = None
+ _arc_tried = [False]
++_MEOW_TUNE = bool(os.environ.get("VLLM_MEOW_TUNE"))  # tests only (vllm/meow_tune.py)
+ 
+ 
+-def _arc_setup(device: torch.device, hc: int, hidden: int) -> None:
++def _arc_setup(device: torch.device, hc: int, hidden: int, max_rows: int) -> None:
+     """Once per process, at the first eager decoder-layer forward (the profile run, reached by both TP ranks)."""
+     if _arc_tried[0] or torch.cuda.is_current_stream_capturing():
+         return
+@@ -132,8 +139,10 @@ def _arc_setup(device: torch.device, hc: int, hidden: int) -> None:
+     from vllm.distributed import get_tp_group
+ 
+     tp = get_tp_group()
+-    if tp.world_size == 2 and hc == _meow_arc.HC_MAX and hidden == _meow_arc.HC_DIM:
++    if _meow_arc is not None and tp.world_size == 2 and hc == _meow_arc.HC_MAX and hidden == _meow_arc.HC_DIM:
+         _meow_arc.setup(tp.cpu_group, device, tp.rank_in_group, tp.world_size, hc)
++    if _meow_pipe is not None and tp.world_size == 2 and hc == _meow_pipe.HC and hidden == _meow_pipe.HC_DIM:
++        _meow_pipe.setup(tp.cpu_group, device, tp.rank_in_group, tp.world_size, max_rows)
+ 
+ 
+ def without_modelopt_fp4(
+@@ -416,6 +425,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+             hc_config,
+             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
+         )
++        self._meow_max_rows = vllm_config.scheduler_config.max_num_batched_tokens
+ 
+     def forward(
+         self,
+@@ -432,11 +442,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         prev_partial: bool = False,  # E105: prev_block_output's TP all-reduce was deferred
+         defer_mlp_ar: bool = False,  # E105: the caller's next consumer of mlp_out is a combine_and_mix
+     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
+-        if _meow_arc is not None:
++        if _meow_arc is not None or _meow_pipe is not None:
+             if not _arc_tried[0]:
+-                _arc_setup(hidden_states.device, self.config.hc_count, self.config.hidden_size)
+-            elif _meow_arc.CHECK and self.layer_idx == 0:
++                _arc_setup(hidden_states.device, self.config.hc_count, self.config.hidden_size, self._meow_max_rows)
++            elif _meow_arc is not None and _meow_arc.CHECK and self.layer_idx == 0:
+                 _meow_arc.maybe_log()
++            if _MEOW_TUNE and _meow_pipe is not None and self.layer_idx == 0:
++                _meow_pipe.retune()
+         self._meow_out_partial = False
+         if _MEOW_PF and not getattr(self, "_meow_pf_linked", False):
+             # meow E075 (VLLM_MEOW_DENSE_PF=1): L2-warm link,
+@@ -453,7 +465,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
+             # must be materialized before the addition.
+             if prev_block_output is not None:
+                 if prev_partial:  # E105: never deferred into a PLE layer by the model loop; finish it if so
+-                    prev_block_output = _meow_arc.all_reduce(prev_block_output)
++                    pipe = _meow_pipe is not None and _meow_pipe.active(prev_block_output)
++                    prev_block_output = (_meow_pipe if pipe else _meow_arc).all_reduce(prev_block_output)
+                     prev_partial = False
+                 hidden_states = attn_hc.combine(
+                     hidden_states, prev_block_output, prev_injection
+@@ -486,11 +499,17 @@ class Qwen4ExpDecoderLayer(nn.Module):
+             )
+         # E105 (VLLM_MEOW_AR_COMBINE=1): skip out_proj / o_proj's TP all-reduce at small M; the MLP-side
+         # combine_and_mix below does it. Not with anything that reads attn_out in between (the E059 hook).
++        # E115h (VLLM_MEOW_AR_PIPE): the same at large M of an eager step.
+         arc_m = (
+-            _meow_arc is not None
+-            and _meow_arc.ready(block_input.device)
+-            and block_input.dim() == 2
+-            and block_input.shape[0] <= _meow_arc.MAX_ROWS
++            block_input.dim() == 2
++            and (
++                (
++                    _meow_arc is not None
++                    and block_input.shape[0] <= _meow_arc.MAX_ROWS
++                    and _meow_arc.ready(block_input.device)
++                )
++                or (_meow_pipe is not None and _meow_pipe.piped(block_input))
++            )
+             and not self.use_hc_sequence_parallel
+             and aux_out is None
+         )
+@@ -819,7 +838,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
+                 )
+             # E105: mlp_out may stay unreduced when its consumer is the next layer's (non-PLE) or the final
+             # mixer's combine_and_mix
+-            arc_defer = _meow_arc is not None and deepstack_input_embeds is None and (
++            arc_defer = (_meow_arc or _meow_pipe) is not None and deepstack_input_embeds is None and (
+                 self.layers[layer_idx + 1].ple is None
+                 if layer_idx + 1 < self.end_layer
+                 else get_pp_group().is_last_rank
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/hc.py b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+index e83087f..5944e6a 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/hc.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+@@ -174,7 +174,9 @@ def _hc_gate_mix_kernel(
+     tl.store(y_ptr + row * stride_y + offs_inner, acc, mask)
+ 
+ 
+-def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
++def hc_gate_mix(
++    x: torch.Tensor, gate: torch.Tensor, hc_count: int, out: torch.Tensor | None = None
++) -> torch.Tensor:
+     N, DIM = gate.shape
+     assert x.shape == gate.shape
+     assert DIM % hc_count == 0
+@@ -182,7 +184,8 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
+     assert gate.stride(1) == 1
+ 
+     HC_DIM = DIM // hc_count
+-    out = x.new_empty(N, HC_DIM)
++    if out is None:
++        out = x.new_empty(N, HC_DIM)
+     BLOCK_SIZE = 512
+     _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
+         x,

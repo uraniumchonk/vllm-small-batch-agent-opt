@@ -1,0 +1,510 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E115g: a chat's next turn starts at the end of the answer
+ just written
+
+A prefix of a model with recurrent layers can be reused only where the recurrent state was kept.
+In an answer that was the last end of a block (1,088 tokens), so the next turn computed the rest
+of the answer again. VLLM_MEOW_KV_ANSWER=1: a running request keeps the state at the last
+position on the prefix match grid (64 tokens), and that state is cached when the request ends,
+not when a connector lets go of its blocks. The states give way when blocks run out. Unset: as
+before.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E115g.
+---
+ vllm/meow_answer.py                           | 140 ++++++++++++++++++
+ vllm/v1/core/kv_cache_manager.py              |  26 +++-
+ vllm/v1/core/sched/output.py                  |   5 +
+ vllm/v1/core/sched/scheduler.py               |   7 +
+ vllm/v1/worker/gpu/model_runner.py            |   8 +
+ .../worker/gpu/model_states/mamba_hybrid.py   |  21 +++
+ vllm/v1/worker/mamba_utils.py                 | 107 ++++++++++++-
+ 7 files changed, 312 insertions(+), 2 deletions(-)
+ create mode 100644 vllm/meow_answer.py
+
+diff --git a/vllm/meow_answer.py b/vllm/meow_answer.py
+new file mode 100644
+index 0000000..777bcbc
+--- /dev/null
++++ b/vllm/meow_answer.py
+@@ -0,0 +1,140 @@
++"""E115g: a chat's next turn reuses the answer just written.
++
++Off unless VLLM_MEOW_KV_ANSWER=1. Needs a prefix match unit below the block size.
++
++A prefix of a model with recurrent layers can be reused only at a position whose
++recurrent state was kept. In an answer that is the last block end it crossed (sparse
++retention's decode resume state), so the next turn computes the rest of the answer
++again. With the switch a running request keeps the state at the last position it crossed
++on the prefix match grid instead. That state is cached as soon as the request ends: a
++connector can hold the blocks for much longer, and the next turn may already be here.
++
++The scheduler names the next position, and a block per Mamba group for its state, in
++every step that could reach it (`SchedulerOutput.meow_answer`). The worker copies the
++state there in the step that accepts the token before that position. The state before it
++stays until the next one is known to be written, because a request can end short of a
++position that a step in flight has passed.
++"""
++
++from __future__ import annotations
++
++import os
++import time
++from typing import TYPE_CHECKING
++
++from vllm.logger import init_logger
++from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
++
++if TYPE_CHECKING:
++    from vllm.v1.core.block_pool import BlockPool
++    from vllm.v1.core.kv_cache_utils import KVCacheBlock
++    from vllm.v1.core.single_type_kv_cache_manager import (
++        FullAttentionManager,
++        MambaManager,
++    )
++    from vllm.v1.request import Request
++
++logger = init_logger(__name__)
++
++ON = os.environ.get("VLLM_MEOW_KV_ANSWER", "0") == "1"
++
++
++class AnswerStates:
++    def __init__(
++        self,
++        pool: BlockPool,
++        mamba: list[MambaManager],
++        attention: list[FullAttentionManager],
++        unit: int,
++    ) -> None:
++        self.pool = pool
++        self.mamba = mamba
++        self.attention = attention
++        self.unit = unit
++        # These states are a convenience: leave the last blocks to running requests.
++        self.reserve = max(pool.num_gpu_blocks // 8, len(mamba))
++        # Per request, oldest first: (position, one block per Mamba group). At most
++        # two, and only the last can still be unwritten.
++        self.kept: dict[str, list[tuple[int, list[KVCacheBlock]]]] = {}
++        self.step: dict[str, tuple[int, dict[int, int]]] = {}
++        self.num_cached = self.num_no_room = 0
++        self.log_at = 0.0
++        for manager in mamba:
++            manager.keep_decode_resume_state = False
++
++    def schedule(self, request: Request, start: int, end: int) -> None:
++        """A decode step will compute up to the tokens [start, end) of `request`."""
++        if request.resumable:  # Other tokens can replace the end of its output.
++            return
++        kept = self.kept.setdefault(request.request_id, [])
++        done = start - request.num_in_flight_tokens
++        if len(kept) > 1 and kept[1][0] <= done:
++            self.pool.free_blocks(kept.pop(0)[1])
++        if not kept or kept[-1][0] <= done:
++            # Beyond the reach of the steps in flight, which were not told of it.
++            position = (start // self.unit + 1) * self.unit
++            if position > end:
++                return
++            if self.pool.get_num_free_blocks() < self.reserve:
++                self.num_no_room += 1
++                return
++            kept.append((position, self.pool.get_new_blocks(len(self.mamba))))
++        position, blocks = kept[-1]
++        self.step[request.request_id] = (
++            position,
++            {
++                manager.kv_cache_group_id: block.block_id
++                for manager, block in zip(self.mamba, blocks)
++            },
++        )
++
++    def take_step(self) -> dict[str, tuple[int, dict[int, int]]] | None:
++        step, self.step = self.step, {}
++        return step or None
++
++    def cache(self, request: Request) -> None:
++        """Cache the last state within the request's tokens."""
++        done = min(
++            request.num_computed_tokens - request.num_in_flight_tokens,
++            len(request.block_hashes) * self.unit,
++        )
++        for position, blocks in reversed(self.kept.get(request.request_id, ())):
++            if position <= done:
++                self._cache(request, position, blocks)
++                return
++
++    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
++        """In the order of allocation. Call before the managers free the request."""
++        if not request.is_finished():  # Preempted: it can resume from its last state.
++            self.cache(request)
++        self.step.pop(request.request_id, None)
++        kept = self.kept.pop(request.request_id, ())
++        return [block for _, blocks in kept for block in blocks]
++
++    def _cache(
++        self, request: Request, position: int, blocks: list[KVCacheBlock]
++    ) -> None:
++        request_id = request.request_id
++        block_hash = request.block_hashes[position // self.unit - 1]
++        for manager, block in zip(self.mamba, blocks):
++            key = make_block_hash_with_group_id(block_hash, manager.kv_cache_group_id)
++            self.pool._insert_block_hash(key, block, num_tokens=position)
++            manager._record_tip(request_id, block)
++        for manager in self.attention:
++            manager.cache_blocks(request, position, replay_boundaries=())
++            if position % manager.block_size:
++                # Added to the block's shorter entry (the prompt's tail), which stays
++                # true: attention blocks only grow.
++                key = make_block_hash_with_group_id(
++                    block_hash, manager.kv_cache_group_id
++                )
++                block = manager.req_to_blocks[request_id][position // manager.block_size]
++                self.pool._insert_block_hash(key, block, num_tokens=position)
++        self.num_cached += 1
++        if (now := time.monotonic()) - self.log_at >= 60:
++            self.log_at = now
++            logger.info(
++                "E115 answer states cached=%d, not kept for want of free blocks=%d",
++                self.num_cached,
++                self.num_no_room,
++            )
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 13fa996..71133a6 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Sequence
+ from dataclasses import dataclass
+ from typing import Literal, overload
+ 
++from vllm import meow_answer as _meow_answer  # E115
+ from vllm.distributed.kv_events import BlockStored, KVCacheEvent
+ from vllm.logger import init_logger
+ from vllm.utils.math_utils import cdiv
+@@ -213,6 +214,22 @@ class KVCacheManager:
+             None,
+         )
+ 
++        # E115 (VLLM_MEOW_KV_ANSWER=1, vllm/meow_answer.py).
++        self.meow_answer = None
++        if (
++            _meow_answer.ON
++            and self.state_checkpoint_alignment == hash_block_size
++            and self.coordinator.enable_partial_hash_hits
++            and not enable_kv_cache_events
++        ):
++            managers = self.coordinator.single_type_managers
++            self.meow_answer = _meow_answer.AnswerStates(
++                self.block_pool,
++                [m for m in managers if isinstance(m, MambaManager)],
++                [m for m in managers if isinstance(m, FullAttentionManager)],
++                hash_block_size,
++            )
++
+         # Watermark: minimum number of KV cache blocks to keep free when
+         # admitting waiting/preempted requests, to avoid frequent preemptions.
+         assert watermark >= 0.0, "watermark must be non-negative"
+@@ -671,6 +688,10 @@ class KVCacheManager:
+             num_tokens_main_model,
+             num_encoder_tokens,
+         )
++        if self.meow_answer is not None and total_computed_tokens >= prefill_end:
++            self.meow_answer.schedule(
++                request, total_computed_tokens, num_tokens_main_model
++            )
+ 
+         # P/D: delay caching blocks if we have to recv from
+         # remote. Update state for locally cached blocks.
+@@ -699,7 +720,9 @@ class KVCacheManager:
+             request: The request to free the blocks.
+ 
+         """
++        kept = self.meow_answer.pop_blocks_for_free(request) if self.meow_answer else ()
+         self.coordinator.free(request)
++        self.block_pool.free_blocks(kept)
+ 
+     def remove_skipped_blocks(
+         self,
+@@ -733,7 +756,8 @@ class KVCacheManager:
+             The request's blocks in allocation order.
+ 
+         """
+-        return self.coordinator.pop_blocks_for_free(request)
++        kept = self.meow_answer.pop_blocks_for_free(request) if self.meow_answer else []
++        return kept + self.coordinator.pop_blocks_for_free(request)
+ 
+     def evict_blocks(self, block_ids: set[int]) -> None:
+         """Evict blocks from the prefix cache by their block IDs.
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index 74e1275..bc335ba 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -342,6 +342,11 @@ class SchedulerOutput:
+     # group: {req_id: (E, {kv_cache_group_id: block_id})}. None when off or empty.
+     meow_b4_side: dict[str, tuple[int, dict[int, int]]] | None = None
+ 
++    # E115 (VLLM_MEOW_KV_ANSWER=1, vllm/meow_answer.py): per request, a position this step
++    # can reach and the block per Mamba group that takes the state there:
++    # {req_id: (position, {kv_cache_group_id: block_id})}. None when off or empty.
++    meow_answer: dict[str, tuple[int, dict[int, int]]] | None = None
++
+     # Publish these events once this step's worker output is processed, even
+     # when the step schedules no tokens but frees encoder cache entries.
+     encoder_cache_events: "list[ECCacheEvent] | None" = None
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 59049eb..72b6a20 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -2199,6 +2199,11 @@ class Scheduler(SchedulerInterface):
+             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+             skip_drafts=not drafts_needed,
+             meow_b4_side=self._meow_b4_take() if getattr(self, "_meow_b4", False) else None,
++            meow_answer=(
++                self.kv_cache_manager.meow_answer.take_step()
++                if self.kv_cache_manager.meow_answer
++                else None
++            ),
+         )
+ 
+         # NOTE(Kuntai): this function is designed for multiple purposes:
+@@ -3728,6 +3733,8 @@ class Scheduler(SchedulerInterface):
+         self._inflight_prefills.discard(request)
+         self._unreserve_parked(request)
+         self._set_kv_fetch_stage(request, None)
++        if self.kv_cache_manager.meow_answer:
++            self.kv_cache_manager.meow_answer.cache(request)
+         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+ 
+         # EC Connector: mirror the KV hook. The contract requires firing
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index d5a32f8..93e9bd9 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -220,6 +220,7 @@ from vllm.v1.worker.gpu.sample import meow_exact_head as _meow_xh  # noqa: E402
+ 
+ # E080: decode idle parts (off unless VLLM_MEOW_GFULL is set).
+ from vllm import meow_gfull as _meow_gfull  # noqa: E402
++from vllm import meow_answer as _meow_answer  # noqa: E402  # E115
+ from vllm import meow_b4 as _meow_b4  # noqa: E402  # E084 B4
+ from vllm import meow_turn as _meow_turn  # noqa: E402  # E083
+ 
+@@ -1457,6 +1458,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.req_states.req_id_to_index[req_id]: side
+                 for req_id, side in (scheduler_output.meow_b4_side or {}).items()
+             }
++        if _meow_answer.ON:  # E115: states to keep once this step has sampled.
++            self.model_state.meow_answer = [
++                (self.req_states.req_id_to_index[req_id], position, blocks)
++                for req_id, (position, blocks) in (
++                    scheduler_output.meow_answer or {}
++                ).items()
++            ]
+ 
+         # Update CPU num_computed_prefill_tokens.
+         np.minimum(
+diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+index b89472c..6397ad6 100644
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -7,6 +7,7 @@ import numpy as np
+ import torch
+ import torch.nn as nn
+ 
++from vllm import meow_answer as _meow_answer  # E115
+ from vllm import meow_b4 as _meow_b4  # E084 B4
+ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
+@@ -113,6 +114,9 @@ class MambaHybridModelState(DefaultModelState):
+         # E084 B4 (VLLM_MEOW_KV_B4=1): this step's side exports from the scheduler,
+         # request index -> (E, {kv cache group id: side block id}).
+         self.meow_b4_side: dict[int, tuple[int, dict[int, int]]] = {}
++        # E115 (VLLM_MEOW_KV_ANSWER=1): (request index, position, {kv cache group id:
++        # block id}) of the states this step keeps if it gets there.
++        self.meow_answer: list[tuple[int, int, dict[int, int]]] = []
+         if self.prefix_caching or self._use_replayssm_trackers:
+             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
+             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
+@@ -181,6 +185,14 @@ class MambaHybridModelState(DefaultModelState):
+             [block_tables.block_tables[gid].gpu for gid in mamba_group_ids],
+             [block_tables.input_block_tables[gid] for gid in mamba_group_ids],
+         )
++        if _meow_answer.ON and self.prefix_caching:
++            # Compile the kernel now: no request ever gets to this position.
++            self._mamba_ctx.run_keep_states(
++                [(0, 2**31 - 1, dict.fromkeys(mamba_group_ids, 0))],
++                self.num_accepted_tokens_gpu,
++                self._mamba_state_idx_gpu,
++                self._mamba_state_idx_gpu,
++            )
+ 
+     def preprocess_state(
+         self,
+@@ -518,6 +530,15 @@ class MambaHybridModelState(DefaultModelState):
+             and num_computed_tokens is not None
+             and self._mamba_ctx is not None
+         ):
++            if self.meow_answer:
++                # Before the align step, which can move the states read here.
++                kept, self.meow_answer = self.meow_answer, []
++                self._mamba_ctx.run_keep_states(
++                    kept,
++                    self.num_accepted_tokens_gpu,
++                    self._mamba_state_idx_gpu,
++                    num_computed_tokens,
++                )
+             self._mamba_ctx.run_fused_postprocess_align(
+                 num_reqs,
+                 self.num_accepted_tokens_gpu,
+diff --git a/vllm/v1/worker/mamba_utils.py b/vllm/v1/worker/mamba_utils.py
+index f446ab0..50a72c4 100644
+--- a/vllm/v1/worker/mamba_utils.py
++++ b/vllm/v1/worker/mamba_utils.py
+@@ -16,6 +16,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
+ )
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
++from vllm.utils.torch_utils import async_tensor_h2d
+ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+ from vllm.v1.core.kv_cache_utils import is_mamba_group, is_mamba_prefix_caching_group
+ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+@@ -206,6 +207,7 @@ def _copy_mamba_state_block(
+     COPY_BLOCK_SIZE: tl.constexpr,
+     CONV_STATE_DIM_FIRST: tl.constexpr,
+     TEMPORAL_TILES: tl.constexpr,
++    DST_IS_BLOCK_ID: tl.constexpr = False,
+ ):
+     """Copy one (layer, state-type) mamba state block between block columns.
+ 
+@@ -219,6 +221,7 @@ def _copy_mamba_state_block(
+ 
+     The caller owns the decision logic (which columns, whether to copy); this
+     device function only performs the byte copy for the given metadata slot.
++    With `DST_IS_BLOCK_ID`, `dst_col` is the block itself, not its column.
+ 
+     `tile_idx` in `[0, TEMPORAL_TILES)` partitions the temporal state's
+     u64 range into `TEMPORAL_TILES` contiguous, COPY_BLOCK_SIZE-aligned
+@@ -244,7 +247,10 @@ def _copy_mamba_state_block(
+     # Widen block ids to int64 before they reach `block_id * state_block_stride`
+     # below: state_block_stride can exceed 2**31 bytes for large mamba caches,
+     # and Triton would otherwise do the multiply in int32 and wrap.
+-    dest_block_id = tl.load(block_table_base + dst_col).to(tl.int64)
++    if DST_IS_BLOCK_ID:
++        dest_block_id = dst_col.to(tl.int64)
++    else:
++        dest_block_id = tl.load(block_table_base + dst_col).to(tl.int64)
+     dst_addr = state_base_addr + dest_block_id * state_block_stride
+ 
+     is_conv_state = conv_width > 0
+@@ -732,6 +738,66 @@ def _get_mamba_gpu_state_copy_funcs(
+     return state_copy_funcs
+ 
+ 
++@triton.jit
++def keep_mamba_state_kernel(
++    # int32 [rows, ROW_SIZE]: request slot, position, then a block id per Mamba group.
++    rows_ptr,
++    num_accepted_tokens_ptr,
++    mamba_state_idx_ptr,
++    num_computed_tokens_ptr,  # after this step's acceptance
++    block_table_ptrs_ptr,
++    block_table_stride_req: tl.int64,
++    state_base_addrs_ptr,
++    state_block_strides_ptr,
++    state_elem_sizes_ptr,
++    state_inner_sizes_ptr,
++    state_conv_widths_ptr,
++    state_group_indices_ptr,
++    state_dim_row_count_ptr,
++    state_dim_row_stride_ptr,
++    ROW_SIZE: tl.constexpr,
++    COPY_BLOCK_SIZE: tl.constexpr,
++    CONV_STATE_DIM_FIRST: tl.constexpr,
++    TEMPORAL_TILES: tl.constexpr,
++):
++    """E115: copy a request's state at a position into the row's blocks, if this step
++    accepted the token before that position (vllm/meow_answer.py).
++
++    Grid: (rows, num_states, TEMPORAL_TILES).
++    """
++    row_ptr = rows_ptr + tl.program_id(0) * ROW_SIZE
++    state_idx = tl.program_id(1)
++    req_idx = tl.load(row_ptr)
++    position = tl.load(row_ptr + 1)
++    num_computed = tl.load(num_computed_tokens_ptr + req_idx)
++    num_accepted = tl.load(num_accepted_tokens_ptr + req_idx)
++    token_bias = position - (num_computed - num_accepted + 1)
++    if token_bias < 0 or position > num_computed:
++        return
++    _copy_mamba_state_block(
++        state_idx,
++        req_idx,
++        tl.load(mamba_state_idx_ptr + req_idx),
++        tl.load(row_ptr + 2 + tl.load(state_group_indices_ptr + state_idx)),
++        token_bias,
++        block_table_ptrs_ptr,
++        block_table_stride_req,
++        state_base_addrs_ptr,
++        state_block_strides_ptr,
++        state_elem_sizes_ptr,
++        state_inner_sizes_ptr,
++        state_conv_widths_ptr,
++        state_group_indices_ptr,
++        state_dim_row_count_ptr,
++        state_dim_row_stride_ptr,
++        tl.program_id(2),
++        COPY_BLOCK_SIZE,
++        CONV_STATE_DIM_FIRST,
++        TEMPORAL_TILES,
++        DST_IS_BLOCK_ID=True,
++    )
++
++
+ @dataclasses.dataclass(slots=True)
+ class MambaSpecDecodeGPUContext:
+     """Context for GPU-side Mamba state copy operations during the
+@@ -1176,6 +1242,45 @@ class MambaSpecDecodeGPUContext:
+             TEMPORAL_TILES=_TEMPORAL_TILES,
+         )
+ 
++    def run_keep_states(
++        self,
++        rows: list[tuple[int, int, dict[int, int]]],
++        num_accepted_tokens_gpu: torch.Tensor,
++        state_idx_gpu: torch.Tensor,
++        num_computed_tokens_gpu: torch.Tensor,
++    ) -> None:
++        """E115: keep the states of `rows` (request slot, position, {kv cache group id:
++        block id}) whose position this step has reached."""
++        assert self.is_initialized
++        table = async_tensor_h2d(
++            [
++                [slot, position, *(blocks[gid] for gid in self.mamba_group_ids)]
++                for slot, position, blocks in rows
++            ],
++            dtype=torch.int32,
++            device=state_idx_gpu.device,
++        )
++        keep_mamba_state_kernel[(len(rows), self.num_states, _TEMPORAL_TILES)](
++            table,
++            num_accepted_tokens_gpu,
++            state_idx_gpu,
++            num_computed_tokens_gpu,
++            self.block_table_ptrs,
++            self.block_table_stride_req,
++            self.state_base_addrs,
++            self.state_block_strides,
++            self.state_elem_sizes,
++            self.state_inner_sizes,
++            self.state_conv_widths,
++            self.state_group_indices,
++            self.state_dim_row_count,
++            self.state_dim_row_stride,
++            ROW_SIZE=table.shape[1],
++            COPY_BLOCK_SIZE=1024,
++            CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
++            TEMPORAL_TILES=_TEMPORAL_TILES,
++        )
++
+     def run_fused_postprocess_align(
+         self,
+         num_reqs: int,
