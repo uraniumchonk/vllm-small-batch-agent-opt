@@ -62,6 +62,22 @@ our production since 2026-12-05 07:47, except 2026-12-19 13:33 to 2026-12-20 06:
 | E106f | VLLM_MEOW_QSA_WS_GUARD | yes, since 2026&#8209;12&#8209;12 |
 | E106g | none of its own: active when VLLM_MEOW_TURN contains inblock | yes, since 2026&#8209;12&#8209;12 |
 | E106h | VLLM_MEOW_KV_B4_K=&lt;k&gt;, VLLM_MEOW_KV_B4_FREE=1 | yes, since 2026&#8209;12&#8209;13 |
+| E115a | VLLM_MEOW_LATE_MS=&lt;ms&gt; | yes, since 2026&#8209;12&#8209;22 |
+| E115b | VLLM_MEOW_MIX_CHUNK=&lt;tokens&gt;, VLLM_MEOW_MIX_ROUNDS=&lt;steps&gt;, VLLM_MEOW_MIX_ALONE=1 | no |
+| E115c | VLLM_MEOW_DRAFT_SHORT=&lt;json&gt;, VLLM_MEOW_DRAFT_FIT_MIN | no |
+| E115d | VLLM_MEOW_TURN with hostmemo | yes, since 2026&#8209;12&#8209;22 |
+| E115e | VLLM_MEOW_LMCGATE_AHEAD=&lt;chunks&gt; | yes, since 2026&#8209;12&#8209;22 |
+| E115f | none of its own: active when VLLM_MEOW_TURN contains lmcgate | yes, since 2026&#8209;12&#8209;22 |
+| E115g | VLLM_MEOW_KV_ANSWER=1 | yes, since 2026&#8209;12&#8209;22 |
+| E115h | VLLM_MEOW_AR_PIPE=&lt;rows&gt; | no |
+| E115i | none | yes, since 2026&#8209;12&#8209;22 |
+| E115j | VLLM_MEOW_ASIDE=&lt;share&gt; | yes, since 2026&#8209;12&#8209;22 |
+| E115k | VLLM_MEOW_ROOM=1 | yes, since 2026&#8209;12&#8209;22 |
+| E119 | VLLM_MEOW_CARD_TIER=&lt;seconds&gt; | yes, since 2026&#8209;12&#8209;23 |
+| E120a | none | yes, since 2026&#8209;12&#8209;23 |
+| E120b | none | yes, since 2026&#8209;12&#8209;23 |
+| E120c | none | yes, since 2026&#8209;12&#8209;23 |
+| E120d | none | yes, since 2026&#8209;12&#8209;23 |
 
 A patch whose switch is none is on when applied.
 
@@ -118,18 +134,37 @@ Files are under `vllm/`.
 - **E106 head fix**: switch: `VLLM_MEOW_HEAD_FIX=<fit .pt>` with `VLLM_MEOW_HEAD_FIX_MODE=fold` (with E105c); in production: yes, since 2026-12-12 (our fit file, not published); files: new `quantization/online/meow_head_fix.py`, `quantization/online/lm_head.py`
 - **E106f**: switch: `VLLM_MEOW_QSA_WS_GUARD` (default `1`; `0` = upstream's single request); in production: yes, since 2026-12-12 (acts only when the budget does not fit); files: `models/qwen4_exp/nvidia/ops/qsa_indexer.py`
 - **E106g**: switch: none of its own: active when `VLLM_MEOW_TURN` contains `inblock` (E083); files: `meow_turn.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`
-- **E106h**: switch: `VLLM_MEOW_KV_B4_K=<k>`, `VLLM_MEOW_KV_B4_FREE=1` (with E084's B4; both unset by default); in production: yes (`4` and `1`), since 2026-12-13; files: `meow_b4.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`
+- **E106h**: switch: `VLLM_MEOW_KV_B4_K=<k>`, `VLLM_MEOW_KV_B4_FREE=1` (with E084's B4; both unset by default); in production: yes, since 2026-12-13 (`4` and `1`; `16` and `1` since 2026-12-14); files: `meow_b4.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`
+- **E115a**: switch: `VLLM_MEOW_LATE_MS=<ms>` (we use 20); `VLLM_MEOW_TUNE=<json file>` (tests); in production: since 2026-12-22 14:49 (v2.4); files: new `v1/engine/meow_late.py`, new `meow_tune.py`, `v1/engine/core.py`
+- **E115b**: switch: do not set it together with E115j; files: `v1/core/sched/scheduler.py`
+- **E115c**: files: `v1/core/sched/scheduler.py`, `v1/request.py`
+- **E115d**: switch: part `hostmemo` of E083's `VLLM_MEOW_TURN`; use it with a chat template you trust; in production: since v2.4; files: new `v1/core/meow_hash_memo.py`, new `multimodal/media/meow_known.py`, `meow_turn.py`, 10 more (card)
+- **E115e**: switch: with E083's `lmcgate` (we use 4); in production: since v2.4; files: `meow_lmcgate.py`, `meow_turn.py`
+- **E115f**: in production: since v2.4; files: `meow_lmcgate.py`
+- **E115g**: switch: needs `--prefix-match-unit` below the block size; in production: since v2.4; files: new `meow_answer.py`, `v1/core/kv_cache_manager.py`, `v1/core/sched/scheduler.py`, `v1/core/sched/output.py`, `v1/worker/mamba_utils.py`, 2 more (card)
+- **E115h**: switch: with it `VLLM_MEOW_AR_PIPE_HC=<rows>`, `VLLM_MEOW_AR_PIPE_CHUNK=<rows>`; files: new `model_executor/layers/meow_ar_pipe.py`, new `meow_ar_pipe.cu`, 4 more (card)
+- **E115i**: in production: since 2026-12-22 17:55 (v2.5); files: `sampling_params.py`, `v1/engine/core.py`, `v1/engine/parallel_sampling.py`, `v1/worker/gpu/sample/logit_bias.py`, `v1/worker/gpu/sample/prompt_logprob.py`
+- **E115j**: switch: we use 0.1; in production: since v2.5, its last repair since v2.6; files: new `v1/core/sched/meow_aside.py`, `v1/core/sched/scheduler.py`
+- **E115k**: switch: needs `--scheduling-policy priority`; in production: since v2.5; files: `v1/core/sched/scheduler.py`
+- **E119**: switch: we use 15; needs `--scheduling-policy priority`, use it with E115k; `VLLM_MEOW_CARD_WAIT=<seconds>` (120), `VLLM_MEOW_CARD_HOLD=0` (test); in production: since 2026-12-23 07:02 (v2.6); files: new `v1/core/meow_card_tier.py`, `v1/core/block_pool.py`, `v1/core/kv_cache_manager.py`, `v1/core/sched/scheduler.py`, `meow_answer.py`
+- **E120a**: in production: since v2.6; files: new `renderers/meow_unsent.py`, `renderers/base.py`, `multimodal/processing/processor.py`, 4 more (card)
+- **E120b**: in production: since v2.6; files: `v1/core/sched/scheduler.py`
+- **E120c**: in production: since v2.6; files: `v1/worker/gpu/kv_connector.py`, `v1/worker/gpu/model_runner.py`, `v1/worker/mm_encoder_model_runner.py`
+- **E120d**: in production: since v2.6; files: `entrypoints/openai/chat_completion/protocol.py`
 
 </details>
 
-With every switch unset, each patch except E065a, E065b, E105a, E106, E106c and E106f runs the
-upstream code path. E065a changes one call so that it works with the merge base's library; E065b
+With every switch unset, each patch except E065a, E065b, E105a, E106, E106c, E106f, E115i, E115k and
+E120a to E120d runs the upstream code path. E065a changes one call so that it works with the merge base's library; E065b
 only adds the `dflash` method and its taps, which run only with a DFlash drafter; E105a changes the
 DFlash2 probabilistic draft path only. E106 (patches 43 and 44) is on by default
 (`VLLM_MEOW_COW_GUARD=0` turns it off); E106c is on by default on sm_86 GPUs (`VLLM_MEOW_QSA_SM86=0`
 turns it off); E106f is on by default and acts only when a QSA prefill logits budget does not fit
 (`VLLM_MEOW_QSA_WS_GUARD=0` turns it off). E106g runs only with E083's `inblock`. E106h acts only
-with E084's B4 and its own switches set; with both unset nothing changes.
+with E084's B4 and its own switches set; with both unset nothing changes. E115i and E120a to E120d are
+repairs without a switch. E115k has one part without a switch: under `--scheduling-policy priority` a
+request whose cache load failed gives its reservation back. E115f acts with E083's `lmcgate`, and
+E115d lowers the shortest text that E083's `tokmemo` keeps.
 
 2026-12-11 (v2): production moved to this series' patches 28–43 (E100–E106) on 2026-12-11 06:05,
 back to patches 1–27 at 07:54 after broken replies, and to patches 28–43 again at 09:51 (live until
@@ -164,6 +199,21 @@ instead of about twice its prompt's blocks. Card under
 [Cards: v2.3](#cards-v23-patch-49-in-production-since-2026-12-13). Model folder, flags, environment
 and LMCache are v2.2's plus the two switches `VLLM_MEOW_KV_B4_K=4` and `VLLM_MEOW_KV_B4_FREE=1`; no
 speed change is expected, and v2.3 was not timed.
+
+2026-12-22 (v2.4): production added this series' patches 50–57 on 2026-12-22 14:49. The next turn of a
+chat starts sooner: its host work is not repeated (E115d), it asks the cache only for what can be there
+(E115e), and it starts at the end of the last answer (E115g). E115a and the repair E115f are on, too;
+E115b, E115c and E115h are off. Cards under
+[Cards: v2.4](#cards-v24-patches-5057-2026-12-22).
+
+2026-12-22 (v2.5): production added patches 58–60 on 2026-12-22 17:55. Batch work stands aside for an
+agent's answer (E115j) and gives up its room (E115k); a request with bad parameters fails alone
+(E115i). Cards under [Cards: v2.5](#cards-v25-patches-5860-2026-12-22).
+
+2026-12-23 (v2.6): production added patches 61–65 on 2026-12-23 07:02. An agent's conversation stays on
+the cards for 15 s after an answer (E119), and four repairs came in (E120a to E120d). Cards under
+[Cards: v2.6](#cards-v26-patches-6165-in-production-since-2026-12-23). LMCache got its own patches with
+each of the three versions ([its page](../../lmcache/v0.5.6/README.md)).
 
 Patch ids: E006a/b/c, E043–E047 and E058 are the Qwen3.8-27B patches of the same ids, ported
 (E065 was the port and bring-up of this model; its own two patches are E065a and E065b). E059 is
@@ -272,6 +322,20 @@ through a link in that cache folder.
     commit, patch 49 changes the 48-patch state exactly as the commit changed our v2.2 production
     tree into our v2.3 production tree; no other file of the two production trees differs under
     `vllm/`. `check-upstream.sh` 49 of 49 OK (34 files created by the series).
+- 2026-12-23: patches 50–65 from the 47 engine commits between our v2.3 and v2.6 production trees,
+  regrouped so that a feature and its later repairs are one patch; our test files are not published.
+  - The 16 patches change the 49-patch state exactly as the 47 commits changed our v2.3 tree, apart
+    from 43 lines: our work labels in comments and log lines became the patch ids, and an internal
+    project name was removed.
+  - Check on a clean checkout of 23ead69: `apply.sh --check` CLEAN (65 of 65), apply OK, then APPLIED.
+    Of the 4,558 files under `vllm/` 4,485 equal our v2.6 production tree byte for byte. 57 differ in
+    comments and docstrings only, 10 also in the label of a log line. 6 differ in code: 5 through the
+    unpublished E079 code, and `meow_moefuse.py` because our tree lacks E091. `check-upstream.sh`
+    65 of 65 OK.
+  - CPU tests on the applied tree: 437 passed and 43 skipped (they need a GPU) in 19 test files of the
+    touched parts; vLLM's own `test_scheduler.py` and `test_async_scheduler.py` pass except 7 tests
+    that need a model download or a missing fixture. Nothing ran on a GPU from this folder's files;
+    the GPU numbers on the cards come from our own builds of the same code.
 
 ## Cards
 
@@ -1277,9 +1341,9 @@ pool at the v2.3 start: 562,153 tokens (start-log reading, as on v2.2).
       (`VLLM_MEOW_KV_EVICT_STORED=1` and a connector with `take_stored_boundary_states`) and the
       connector pins the blocks its store ops read until those ops settle; otherwise it logs why
       it stays off, and the side block goes with the request as before.
-    - It reads the pinning from the connector attribute `_e093_on`, which a 2026-12-08 LMCache
-      change of ours, not yet in this repo, sets under `LMCACHE_MEOW_OFFER_PIN=1`; no patch of
-      this repo's LMCache series defines it. With that series as published, the free rule logs
+    - It reads the pinning from the connector attribute `_e093_on`, which
+      [E093](../../lmcache/v0.5.6/README.md) of this repo's LMCache series sets under
+      `LMCACHE_MEOW_OFFER_PIN=1` (in the series since 2026-12-23). Without it the free rule logs
       `off (the connector does not pin the blocks of its store ops)` and K alone applies.
 - From the rule, for a 100,000-token prompt computed alone (computed, not run): 92 full-attention
   blocks, 1 ring block, 3 blocks per state group, and side blocks per group 23 with the switches
@@ -1363,4 +1427,406 @@ pool at the v2.3 start: 562,153 tokens (start-log reading, as on v2.2).
   switches). At the point where the pool is full the behaviour is as before (a preemption, the
   request resumes); that point now comes at about twice the computed prompt tokens.
 - Upstream status: not proposed (E084's B4 is ours).
+- Written by: Claude.
+
+## Cards: v2.4 (patches 50–57, 2026-12-22)
+
+v2.4 ran from 2026-12-22 14:49 to 17:55. It is about the next turn of a chat: work that was already
+done for the last turn is not done again. Patches 50, 53, 54, 55 and 56 are switched on; 51, 52 and
+57 are in the tree and off.
+
+All of v2.4 together, the same requests to the two production builds on 2× RTX 3090 (v2.3 at 13:29
+to 13:33, v2.4 at 14:50 to 14:53, one run each):
+
+| Measured | v2.3 | v2.4 |
+|---|---:|---:|
+| First text, 24 turns of 8 real conversations, median, ms | 403 | 201 |
+| The 14 turns with pictures, median, ms | 397 | 196 |
+| The 10 turns with text only, median, ms | 437 | 235 |
+| Next turn after an answer, median of 16, ms | 189 | 71 |
+| Tokens computed for that turn, median | 610 | 270 |
+
+- The conversations had 38,000 to 158,000 tokens. All 24 turns were faster.
+- Writing speed did not change beyond the spread between runs of one build.
+- v2.4 also captured larger prompt graphs and drafts 3 tokens at 3 and 4 requests (serving flags, not
+  patches). The KV pool is 551,473 tokens at its start, 561,182 with v2.3.
+- The parts were not measured apart on the two cards. What a card says about one part comes from the
+  setup it names. **Small test engine** means four layers of this model on one RTX 3090.
+
+Tests for all of patches 50 to 65: [How the series was made and checked](#how-the-series-was-made-and-checked-2026-12-05),
+entry 2026-12-23.
+
+### E115a The step after a long one is chosen late
+- Switch: `VLLM_MEOW_LATE_MS=<ms>` (0 or unset = off; we use 20).
+- Files: new `v1/engine/meow_late.py`, new `meow_tune.py`, `v1/engine/core.py`.
+- Problem: a short request that arrives while a long prompt is read waits for two long steps, not for
+  one. Two steps are in flight, and the second is chosen when the first starts.
+- Change: the step after a long one is chosen m ms before the long one should end. A request that
+  arrived in the meantime is in it. The time of a step is learned from the steps before; only steps
+  of 150 ms and more are waited for.
+- `VLLM_MEOW_TUNE=<json file>` (test tool, leave it unset): settings to change while the engine
+  runs, read again when the file changes.
+- Measured: only together with patch 51's `VLLM_MEOW_MIX_ALONE=1`, and on another model
+  ([Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md), group G). Not
+  measured on its own for this model.
+- Cost: when a step ends earlier than expected the card waits a few ms for the next one.
+- Signs it is off or broken: no log line. A short request beside a long prompt waits for two steps.
+- At the next upstream version: look at `step_with_batch_queue` in `core.py`; the wait stands before
+  the scheduler is asked.
+- Upstream status: not proposed.
+- Written by: Claude.
+
+### E115b Long prompts share a small part of a step (off)
+- Switch: `VLLM_MEOW_MIX_CHUNK=<tokens>`, `VLLM_MEOW_MIX_ROUNDS=<steps>`,
+  `VLLM_MEOW_MIX_ALONE=1`; all unset by default.
+- Files: `v1/core/sched/scheduler.py`.
+- Problem: upstream a prompt that is being read takes the whole token budget of every step. New
+  requests are not admitted before it is done, and every answer gets one round per long step.
+- Change: with others around all long prompts together compute `MIX_CHUNK` tokens a step, first the
+  one that has waited longest for its size. `MIX_ROUNDS` steps without them follow while answers are
+  written. With `MIX_ALONE=1` a prompt that is alone is read in the same small steps.
+- Measured on 2× RTX 3090, 2026-12-20, one engine start, a prompt of about 60,000 tokens (median of 3).
+  A setting is `MIX_CHUNK` and `MIX_ROUNDS`:
+
+| Setting | Answer beside it, tokens/s | Its first text, s | Short turn beside a 48,000-token prompt, median, ms |
+|---|---:|---:|---:|
+| off | 6.9 | 5.95 | 2,184 |
+| 4,352 : 11 | 42.8 | 7.06 | 162 |
+| 4,352 : 12 | 44.2 | 7.17 | 160 |
+| 4,352 : 13 | 46.6 | 7.24 | 149 |
+
+- `VLLM_MEOW_LATE_MS=20` and `hostmemo` were on in all four settings, and a step had 4,357 tokens. A
+  second round of the short turns gave 2,182, 153, 154 and 164 ms.
+- Why it is off: the long prompt's own first text comes 19 to 22% later. We had asked for 50
+  tokens/s at 15% at most, and no setting gave both.
+- Do not use it together with E115j: both decide how many prompt tokens a step has.
+- At the next upstream version: `schedule()` in `scheduler.py`, the loop over running requests and the
+  admission of waiting ones.
+- Upstream status: not proposed.
+- Written by: Claude.
+
+### E115c Fewer drafts where few are accepted (off)
+- Switch: `VLLM_MEOW_DRAFT_SHORT='{"<requests>": <drafts>}'`, unset by default;
+  `VLLM_MEOW_DRAFT_FIT_MIN` (default 0.85).
+- Files: `v1/core/sched/scheduler.py`, `v1/request.py`.
+- Problem: the draft count per number of requests is set for text the drafter knows well. In prose
+  the last positions of a long draft are hardly ever accepted, and checking them costs time.
+- Change: each request keeps a running mean of how many of its first three drafts were accepted.
+  When the mean over a step's requests is below `FIT_MIN`, the count of `DRAFT_SHORT` is used.
+- Measured: not for this model. It was written for Glimmer's long drafts; this model drafts 2 to 4.
+- The Glimmer folder has a later form of this switch with one limit per number of requests. The two
+  patches do not mix.
+- Upstream status: not proposed.
+- Written by: Claude.
+
+### E115d A long chat's next turn reuses the host work of the last one
+- Switch: part `hostmemo` of `VLLM_MEOW_TURN` (E083); off unless named.
+- Files: new `v1/core/meow_hash_memo.py`, new `multimodal/media/meow_known.py`, `meow_turn.py`,
+  `meow_lmcgate.py`, `entrypoints/launchers/api_server/app_state.py`, `multimodal/hasher.py`,
+  `multimodal/media/image.py`, `multimodal/media/video.py`, `multimodal/parse.py`,
+  `multimodal/processing/processor.py`, `renderers/base.py`, `v1/core/kv_cache_utils.py`,
+  `v1/engine/core_client.py`.
+- Problem: every turn of a chat sends the whole conversation again. The server parsed, tokenized,
+  hashed and decoded all of it each time, before the engine started on the few new tokens.
+- Change, with the same results:
+  - Block hashes of the longest beginning shared with an earlier prompt come from that prompt.
+    Tokens, cache salt and pictures are compared first.
+  - The memo of token ids takes text segments of any length. In a recorded agent chat 440 of 466
+    segments were shorter than the old minimum of 2,048 characters. This minimum
+    (`VLLM_MEOW_TURN_TOKMEMO_MIN`, now 1) belongs to `tokmemo` and changes with the patch even
+    without `hostmemo`.
+  - A picture or a video that was decoded before with the same settings is decoded again only when
+    somebody asks for its pixels. A 20 s clip in 720p took 2.0 to 2.3 s on every turn.
+  - Request bodies are parsed by msgspec, and by `json.loads` when msgspec refuses them.
+- **Use it only with a chat template you trust.** The server's own template runs outside jinja2's
+  sandbox. A template that a request brings along stays inside.
+- Measured (2026-12-22, small test engine, 60 turns of 12 real conversations, prompt median 81,000
+  tokens with 891 new, together with E115e; v2.3 against this): first engine step after 66.0 and
+  14.3 ms, first text after 92.0 and 39.9 ms (medians).
+- Checked on the CPU: 420,642 request bodies read by msgspec equal `json.loads`; 86,430 prompts and
+  404 picture and video cases gave the same hashes and ids with and without the memo.
+- Cost: memory of the server process, bounded: 256 MiB of token ids (`VLLM_MEOW_TURN_TOKMEMO_MB`), 64
+  prompts of hashes, 16,384 known pictures (about 7 MB).
+- Signs it is off or broken: at start `hostmemo: the server's chat template runs outside the sandbox`
+  and `hostmemo: request bodies are parsed by msgspec`. A line `hostmemo: unknown
+  _encode_chat_segments` means the tokenizer's code is another version and is left as it is.
+- At the next upstream version: compare the Qwen4 encoder (`_encode_chat_segments`), the hasher, and
+  what goes into a block hash. A new input of the hash has to be compared in `meow_hash_memo.py`, or
+  two different prompts share blocks.
+- Upstream status: not proposed.
+- Written by: Claude.
+
+### E115e No cache lookup for a turn's new text
+- Switch: `VLLM_MEOW_LMCGATE_AHEAD=<chunks>` (0 or unset = off; we use 4). Needs `lmcgate` (E083).
+- Files: `meow_lmcgate.py`, `meow_turn.py`.
+- Problem: a turn whose new text fills a chunk of 1,088 tokens asked LMCache for that chunk and
+  waited 12 to 30 ms. Nobody can have stored it: the text is new. 72% of our real agent turns were of
+  this kind; of 775 lookups in two days 48 loaded anything.
+- Change: no lookup when at most n full chunks follow the local hit and this engine neither stored
+  nor found the first of them.
+- Cost: when an earlier run of the engine did store them, at most n chunks are computed again.
+- Measured: with E115d (its card).
+- Signs it is off or broken: the line `E083 lmcgate: gated N (M with a new end), looked up ...`; M
+  stays 0 while a chat goes on.
+- At the next upstream version: as E083's `lmcgate`.
+- Upstream status: not proposed; it wraps the connector for our cache.
+- Written by: Claude.
+
+### E115f LMCache stores no chunk before it is computed
+- Switch: none of its own; active with `lmcgate` (E083).
+- Files: `meow_lmcgate.py`.
+- Problem: LMCache could keep wrong KV under a right key, on a disk that survives restarts. The next
+  chat that loads it gets wrong answers. Two ways, both older than v2.4:
+  1. A request with `prompt_logprobs` may not read the cache, so the scheduler drops its hit.
+     LMCache's connector went on counting the hit as computed.
+  2. A lookup found something, no block was free in that step, and the cache server went away before
+     the next try. The connector kept the hit of the first try.
+- Change: a request of the first kind sends no lookup. Every try starts counting from 0.
+- Found by an emulation of the real scheduler and connector with random traffic: 4 of its first
+  runs stopped at such a store. After the repair 716,438 steps ran without an error. Never seen in
+  production.
+- Without `lmcgate` both ways are still open.
+- At the next upstream version: in `lmcache_mp_metadata.py`, look at whether the store's bound is the
+  engine's own computed count.
+- Upstream status: not reported.
+- Written by: Claude.
+
+### E115g The next turn starts at the end of the answer just written
+- Switch: `VLLM_MEOW_KV_ANSWER=1` (unset = off). Needs `--prefix-match-unit` below the block size (we
+  use 64).
+- Files: new `meow_answer.py`, `v1/core/kv_cache_manager.py`, `v1/core/sched/output.py`,
+  `v1/core/sched/scheduler.py`, `v1/worker/gpu/model_runner.py`,
+  `v1/worker/gpu/model_states/mamba_hybrid.py`, `v1/worker/mamba_utils.py`.
+- Problem: this model has recurrent layers. A cached chat can go on only from a position whose
+  recurrent state was kept, and in an answer that was every 1,088th token. So the next turn computed
+  up to 1,087 tokens of the last answer again.
+- Change: a running request keeps the state at the last multiple of 64 tokens. The state is cached
+  when the request ends, not when LMCache lets go of its blocks.
+- Measured on 2× RTX 3090: the table of v2.4, last two rows. Kept states were equal bit for bit to
+  computed ones in two test sessions.
+- Cost: one block per recurrent group (4) for each running request, for some steps two. No state is
+  kept when less than an eighth of the pool is free (E119 lowers this for agents).
+- Limits: not kept for streaming input. Only on the cards: LMCache still stores whole chunks.
+- Signs it is off or broken: once a minute `E115 answer states cached=N, not kept for want of free
+  blocks=M`. The usage field of the next turn: cached tokens end near the end of the last answer.
+- At the next upstream version: `MambaManager`'s own state for decode (`keep_decode_resume_state`)
+  is replaced by this one; check whether it moved.
+- Upstream status: not proposed.
+- Written by: Claude.
+
+### E115h Sums between the cards in pieces (off)
+- Switch: `VLLM_MEOW_AR_PIPE=<rows>` (0 or unset = off, not imported);
+  `VLLM_MEOW_AR_PIPE_HC=<rows>` (default 1536), `VLLM_MEOW_AR_PIPE_CHUNK=<rows>` (default 1088).
+- Files: new `model_executor/layers/meow_ar_pipe.py`, new `meow_ar_pipe.cu`,
+  `distributed/device_communicators/cuda_communicator.py`, `models/qwen4_exp/nvidia/model.py`,
+  `models/qwen4_exp/nvidia/hyperconnection.py`, `models/qwen4_exp/nvidia/ops/hc.py`.
+- Problem: in a large prompt step the card does nothing else while a layer's output crosses to the
+  other card.
+- Change: the rows cross in pieces, and the layer's last mix works on the pieces that have landed.
+- Measured on 2× RTX 3090, 2026-12-22: a full prompt step gained 30 ms of 415, a step of 1,400 tokens
+  lost 18 ms.
+- Why it is off: the steps of a chat's next turn are of the second kind, and the code is delicate.
+- How a fault looks: when the other card never sends, the process ends after about 80 s with a CUDA
+  launch failure. That is on purpose: going on would add old rows.
+- Built with nvcc for sm_86 at the first start.
+- Upstream status: not proposed.
+- Written by: Claude.
+
+## Cards: v2.5 (patches 58–60, 2026-12-22)
+
+v2.5 ran from 2026-12-22 17:55 to 2026-12-23 07:02. It is about agents and batch work on one engine.
+A request says which it is with vLLM's own field `priority`: 0 goes first, everything above 0 is
+batch work. The engine needs `--scheduling-policy priority`.
+
+### E115i A request with bad parameters fails alone
+- Switch: none.
+- Files: `sampling_params.py`, `v1/engine/core.py`, `v1/engine/parallel_sampling.py`,
+  `v1/worker/gpu/sample/logit_bias.py`, `v1/worker/gpu/sample/prompt_logprob.py`.
+- Problem: any of these requests ended the engine for everybody:
+
+| Request | What happens now |
+|---|---|
+| prompt_logprobs of a prompt over about 1,000 tokens | answered |
+| more than 1,024 allowed_token_ids | HTTP 400 |
+| more than 1,024 tokens in logit_bias | HTTP 400 |
+| more than 127 stop_token_ids | HTTP 400 |
+| the largest seed with n above 1 | answered |
+
+- Change: the scores of a prompt are computed 32 rows at a time (1,024 before, which took 486 MiB at
+  once). The limits of the worker are checked when the request comes in. A request that the engine
+  core cannot decode gets the error alone. An engine that loses a socket thread ends; before, it went
+  on answering `/health` and nothing else.
+- In production: the first case ended our engine on 2026-12-22 at 14:19. The others were found by
+  tests.
+- Checked: unit tests; prompt scores were not timed.
+- At the next upstream version: compare `CHUNK_SIZE` in `prompt_logprob.py` and the fixed widths in
+  `logit_bias.py`.
+- Upstream status: not reported.
+- Written by: Claude.
+
+### E115j Batch work stands aside for an answer somebody waits for
+- Switch: `VLLM_MEOW_ASIDE=<share>` (0 or unset = off; we use 0.1).
+- Files: new `v1/core/sched/meow_aside.py`, `v1/core/sched/scheduler.py`.
+- Problem: all requests of a step wait for the whole step. Beside six batch answers an agent's answer
+  was written at less than half the speed it has alone, and beside a long batch prompt it started 5 s late.
+- Change: while a request with priority 0 can run, batch work is in a step only for the given share
+  of the time, and not in the first second. Batch prompts are read one block a step. Batch work goes
+  on when somebody who goes first has waited to start for more than a second: it may hold what that
+  one needs.
+- Measured on 2× RTX 3090, 2026-12-22 16:14 to 16:17, one engine, off / on / on / off. The agent's
+  answer beside n batch answers, tokens/s (mean of the two runs):
+
+| Batch answers beside it | Agent, off | Agent, on | Batch together, off | Batch together, on |
+|---:|---:|---:|---:|---:|
+| 1 | 322 | 402 | 348 | 22 |
+| 3 | 230 | 392 | 757 | 28 |
+| 6 | 161 | 372 | 999 | 48 |
+
+- Beside a batch prompt of 60,000 tokens the agent's first text came after 0.59 s in place of 4.97 s.
+  The batch prompt was read after 8.2 s in place of 6.3 s, and the longest pause in the agent's
+  answer was 190 and 207 ms in place of 34 and 38.
+- Cost: batch work nearly stands still while an agent writes. With no agent there it loses nothing.
+- Not measured: the last repair of this rule (in production since v2.6): a second agent that waits
+  only for the tokens of a step is not held up by batch work. Unit tests only.
+- Leave `VLLM_MEOW_MIX_CHUNK` (E115b) unset with it.
+- Signs it is off or broken: at start `E115j batch work (priority above 0) stands aside: 0.1 of the
+  time`. When clients send no `priority`, nothing happens.
+- At the next upstream version: the calls of `aside` in `schedule()`.
+- Upstream status: not proposed.
+- Written by: Claude.
+
+### E115k A request gets the room of one with a lower priority
+- Switch: `VLLM_MEOW_ROOM=1` (unset = off). The engine refuses to start with it when
+  `--scheduling-policy priority` is missing. One part has no switch (last point of "Change").
+- Files: `v1/core/sched/scheduler.py`.
+- Problem: when batch work holds all places (`--max-num-seqs`) or all KV blocks, an agent waits until
+  one of them ends. With E115j batch work ends much later than before.
+- Change:
+  - The latest running request with a higher priority number is preempted, one a step. It goes on from
+    the cache later.
+  - A place is kept for the one that waits, or the one that gave it up would take it back.
+  - A running request without room no longer has others taken out of the step that is being chosen.
+    Their new blocks already had names in the prefix cache and would never have been computed.
+  - No switch: with the priority policy a request whose cache load failed gives its reservation back.
+    Another one in the queue waited for it for ever.
+- Measured, first text of a request with priority 0 (2026-12-22, small test engine, one run):
+
+| What batch work holds | Off, ms | On, ms |
+|---|---:|---:|
+| all 8 places | 10,144 | 366 |
+| all KV blocks | 18,096 | 395 |
+
+- On 2× RTX 3090 with all 8 places held by batch answers: 102 ms (v2.5) and 88 ms (v2.6), one reading
+  each at the start of the version.
+- Use it with E120c. Preemptions become ordinary with this switch, and without E120c a preemption can
+  spoil what LMCache is storing.
+- Cost: the preempted request loads or computes its KV again.
+- Signs it is off or broken: `E115k <id> (priority p, n tokens) gives its room to <id> ...`, one line
+  each time. The same id more than about five times means trouble. `vllm:num_preemptions_total` does
+  not count these when the one that asked was waiting.
+- At the next upstream version: preemption in `schedule()` and what upstream does with the blocks of
+  a request taken out of the current step.
+- Upstream status: not proposed.
+- Written by: Claude.
+
+## Cards: v2.6 (patches 61–65, in production since 2026-12-23)
+
+v2.6 is in production since 2026-12-23 07:02: v2.5 plus E119, the last repair of E115j, and four
+repairs of which three come from upstream.
+
+### E119 An agent's conversation stays on the card while its tool runs
+- Switch: `VLLM_MEOW_CARD_TIER=<seconds>` (0 or unset = off; we use 15). Needs `--scheduling-policy
+  priority`; use it with `VLLM_MEOW_ROOM=1` (E115k). `VLLM_MEOW_CARD_WAIT=<seconds>` (default 120),
+  `VLLM_MEOW_CARD_HOLD=0` (test: only the order of the free list).
+- Files: new `v1/core/meow_card_tier.py`, `v1/core/block_pool.py`, `v1/core/kv_cache_manager.py`,
+  `v1/core/sched/scheduler.py`, `meow_answer.py`.
+- Problem: an agent stops for some seconds after each answer while its tool runs. Its blocks are free
+  then, and batch work takes them at once. The next turn loads 150,000 tokens and more from memory or
+  disk again.
+- Change:
+  - Blocks that a request with priority 0 used are handed out last for the given seconds, at most
+    half of the pool. When there is more, the oldest turn goes as a whole.
+  - Batch work is let in only when it fits beside them. A smaller batch request may go ahead of one
+    that does not fit. This part is needed: with the order alone 0 of 22 turns were still there.
+  - A batch request waits 120 s for this at most, all its waits together.
+- Measured on 2× RTX 3090, 2026-12-22 23:22 to 23:46: one agent of 127,000 to 159,000 tokens that comes
+  back 1 to 28 s after each answer (22 turns), beside seven batch conversations. 200 s per arm, same
+  requests:
+
+| Measured | v2.5 | v2.6, switch off | v2.6 |
+|---|---:|---:|---:|
+| Agent's first text, median, ms | 940 | 665 | 359 |
+| 9 in 10 under, ms | 1,175 | 757 | 625 |
+| Worst, ms | 1,524 | 940 | 1,122 |
+| Turns still on the cards, of 22 | 1 | 0 | 19 |
+| Batch, tokens/s | 466 | 465 | 444 |
+| Batch, first text, median, s | 1.4 | 1.4 | 2.3 |
+
+- Beside longer batch work (answers of 600 to 2,000 tokens, prompts up to 165,000): agent's first text
+  733 ms with the switch off and 327 with it, batch 621 and 592 tokens/s.
+- Cost: about 5% of the batch work's speed here. It grows when the agents hold a large part of the
+  pool: on the small test engine, where one agent held 40 to 50% of it, batch work lost about half.
+- Limits: two agents that together want more than half of the pool lose the older turn.
+- Signs it is off or broken: at start `E119 card tier: what priority 0 used is kept for 15 s, N blocks
+  at most; batch work is let in only beside it`. When something happened, once a minute `E119 card
+  tier: ... requests that waited for them: N, the longest S s; blocks taken while they were kept: M`.
+  A longest wait near 120 s again and again means that batch work is held too long.
+- At the next upstream version: `FreeKVCacheBlockQueue` (this is a subclass of it) and the arguments of
+  `allocate_slots`.
+- Upstream status: not proposed.
+- Written by: Claude.
+
+### E120a A picture works again after a refused request
+- Switch: none.
+- Files: new `renderers/meow_unsent.py`, `renderers/base.py`, `multimodal/processing/processor.py`,
+  `entrypoints/generate/base/serving.py`, `entrypoints/anthropic/serving.py`,
+  `entrypoints/openai/chat_completion/serving.py`, `v1/engine/async_llm.py`.
+- Problem: a request with a new picture was refused (too long, wrong parameters), or its client left
+  early. The next request with the same picture got HTTP 500. The same happened after a call of
+  `/v1/messages/count_tokens` with a picture. The server had noted the picture as held by the engine,
+  which never got it.
+- Change: the note is taken back when the request does not reach the engine. Token counting makes
+  none.
+- Checked: unit tests; 6 of 8 fail without the change.
+- Cost: a picture that is sent once more than needed is processed once more.
+- How a fault looks: `MultiModalCacheMissError` in the server log.
+- Upstream: the token counting part is upstream's #71234 (`2ade0107`). The rest is ours, not reported.
+  With a base that has #71234, drop the changes in the two `serving.py` files of `anthropic` and
+  `chat_completion`.
+- Written by: Claude.
+
+### E120b A failed cache load does not block the loaded requests
+- Switch: none.
+- Files: `v1/core/sched/scheduler.py`.
+- Problem: LMCache reports a load as failed. The request gives its blocks back but stayed first in the
+  queue of those that hold blocks. It found no room, and requests whose load was complete waited behind
+  it, for ever when nothing else ran.
+- Change: such a request goes back to the normal queue.
+- Checked: upstream's unit test, which fails without the change. Not seen in production.
+- Upstream: backport of #59901 (`1c9ba07d`). Drop it with a base that has it.
+- Written by: Claude.
+
+### E120c LMCache's stores are read before their blocks are used again
+- Switch: none.
+- Files: `v1/worker/gpu/kv_connector.py`, `v1/worker/gpu/model_runner.py`,
+  `v1/worker/mm_encoder_model_runner.py`.
+- Problem: a request is preempted while LMCache still copies its blocks. Another request gets them in
+  the same step. They were set to zero before the wait for the copy, so LMCache stored zeros, or
+  another prompt's KV, under the right key.
+- Change: the wait comes before a step zeroes or copies into the blocks.
+- Checked: unit test, which fails without the change. We looked through the 377 files that our
+  production cache wrote around 48 preemptions: none held a block of zeros.
+- Upstream: backport of #59410 (`aa151b40`). Drop it with a base that has it. The more often requests
+  are preempted (E115k), the more it matters.
+- Written by: Claude.
+
+### E120d JSON output with hidden thinking is no longer empty
+- Switch: none.
+- Files: `entrypoints/openai/chat_completion/protocol.py`.
+- Problem: a request with thinking on, `include_reasoning: false` and a `response_format` got an empty
+  answer. The JSON grammar was put on the first token of the thinking, so the JSON came out there and
+  was hidden.
+- Change: the grammar starts after the thinking, as it does when the thinking is shown.
+- Checked: unit test, which fails without the change.
+- Upstream: backport of #71180 (`926d5b19`). Drop it with a base that has it.
 - Written by: Claude.
