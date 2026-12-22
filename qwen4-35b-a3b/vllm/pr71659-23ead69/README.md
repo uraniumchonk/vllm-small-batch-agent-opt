@@ -333,7 +333,7 @@ through a link in that cache folder.
     unpublished E079 code, and `meow_moefuse.py` because our tree lacks E091. `check-upstream.sh`
     65 of 65 OK.
   - CPU tests on the applied tree: 437 passed and 43 skipped (they need a GPU) in 19 test files of the
-    touched parts; vLLM's own `test_scheduler.py` and `test_async_scheduler.py` pass except 7 tests
+    touched parts; vLLM's own `test_scheduler.py` and `test_async_scheduler.py` pass except 4 tests
     that need a model download or a missing fixture. Nothing ran on a GPU from this folder's files;
     the GPU numbers on the cards come from our own builds of the same code.
 
