@@ -5,9 +5,9 @@ the [Qwen4-35B-A3B set](../../../qwen4-35b-a3b/lmcache/v0.5.6/README.md) by rela
 them live in the [Qwen3.8-27B folder](../../../qwen3.8-27b/lmcache/v0.5.6/README.md)), then the two
 here. `apply.sh` and `check-upstream.sh` read those paths as written; keep the model folders together.
 
-In our production from 2026-12-19 13:33 to 2026-12-20 06:30 with
-[vLLM PR #71659](../../vllm/pr71659-23ead69/README.md), as one LMCache server for both cards. Rig,
-flags and results: [model README](../../README.md).
+In our production from 2026-12-19 13:33 to 2026-12-20 06:30 and from 2026-12-20 12:10 to
+2026-12-22 01:11 with [vLLM PR #71659](../../vllm/pr71659-23ead69/README.md), as one LMCache server
+for both cards. Rig, flags and results: [model README](../../README.md).
 
 | Patch | Switch | In production |
 |---|---|---|

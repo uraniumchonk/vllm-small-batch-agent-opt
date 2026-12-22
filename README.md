@@ -65,7 +65,7 @@ Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tab
 
 ![Qwen4-35B-A3B decode step time per patch stage: 9.7 to 7.4 ms (v2)](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/qwen4_35b_step_time_by_stage_20261211.svg)
 
-- **v2.3** (2026-12-13 00:28 → 12-19 13:33, and 12-20 06:32 → 12-22 14:49): v2.2 + patch 49 (E106h), returning B4 side blocks once LMCache stores them so cold prompts no longer hold ~2× their KV blocks. The PLE table is Qwen's BF16 one since 12-14, FP8 before.
+- **v2.3** (2026-12-13 00:28 → 12-19 13:33, 12-20 06:32 → 12:09, and 12-22 01:12 → 14:47): v2.2 + patch 49 (E106h), returning B4 side blocks once LMCache stores them so cold prompts no longer hold ~2× their KV blocks. The PLE table is Qwen's BF16 one since 12-14, FP8 before.
 - **v2.2** (12-12 10:20 → 12-13 00:27): v2.1 + two engine-exit fixes (QSA prefill workspace halving E106f, resumed-request inblock guard E106g).
 - **v2.1** (12-12 06:18 → 10:20): v2 + patches 44–46 (CoW guard completion, sm_86 QSA tile table, folded draft-head correction) and LMCache L1 24 GiB.
 - **v2** (12-11 09:51 → 12-12 06:18): patches 28–43 (MTP 4 probabilistic drafts + block verify, 11 switches, CoW guard); first morning run rolled back until LMCache stores were emptied across draft-count switches.
@@ -76,7 +76,7 @@ Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tab
 
 ## Muse Glimmer 1.5 30B
 
-The set has 78 vLLM patches on PR #71659 and 11 LMCache patches on 0.5.6. It builds on the 35B's patches and, for the model file, on the open draft PR #75696 by `ruanslv`. It was live from 2026-12-19 13:33 to 2026-12-20 06:30; v4 stays installed and we switch to it at times.
+The set has 78 vLLM patches on PR #71659 and 11 LMCache patches on 0.5.6. It builds on the 35B's patches and, for the model file, on the open draft PR #75696 by `ruanslv`. It was live from 2026-12-19 13:33 to 12-20 06:30 and from 12-20 12:10 to 12-22 01:11; v4 stays installed and we switch to it at times.
 
 Full setup: [`muse-glimmer-1.5-30b/README.md`](muse-glimmer-1.5-30b/README.md) · Complete tables: [`muse-glimmer-1.5-30b/results/`](muse-glimmer-1.5-30b/results/README.md)
 
@@ -185,10 +185,10 @@ Builds on similar consumer GPUs, ours and other people's, at 1 request. Each row
 <summary>Details and sources</summary>
 
 <a id="ob-ours-glimmer"></a>
-**This repo, kept to switch to (Muse Glimmer 1.5 30B, v4).** Live 2026-12-19 to 2026-12-20. Range over the six `typev2` prompt types at 1 request (prose 109, code 458, numeric 982; 220 tok/s on recorded agent replay), KV pool 1,935,149 tokens (7.38 × 262K), FP8 on the global layers. Up to 15 drafts, by text. PCIe, no NVLink. Patch set: [`muse-glimmer-1.5-30b/`](muse-glimmer-1.5-30b/).
+**This repo, kept to switch to (Muse Glimmer 1.5 30B, v4).** Live from 2026-12-19 to 2026-12-22, with a break on 12-20. Range over the six `typev2` prompt types at 1 request (prose 109, code 458, numeric 982; 220 tok/s on recorded agent replay), KV pool 1,935,149 tokens (7.38 × 262K), FP8 on the global layers. Up to 15 drafts, by text. PCIe, no NVLink. Patch set: [`muse-glimmer-1.5-30b/`](muse-glimmer-1.5-30b/).
 
 <a id="ob-ours-35b"></a>
-**This repo, live (Qwen4-35B-A3B, v2.6).** Live since 2026-12-05, except for the day Glimmer ran (12-19 13:33 to 12-20 06:32). Aggregate tok/s at 1 request from the temperature-0 sweep of 2026-12-11 (v2 column; sampled replay 388–408 tok/s on v2–v2.1), KV pool 551,473 tokens (v2.4–v2.6), BF16. PLE table in BF16, 4 probabilistic MTP drafts, PCIe, no NVLink. Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
+**This repo, live (Qwen4-35B-A3B, v2.6).** Live since 2026-12-05, except while Glimmer ran (12-19 13:33 to 12-20 06:32, and 12-20 12:09 to 12-22 01:12). Aggregate tok/s at 1 request from the temperature-0 sweep of 2026-12-11 (v2 column; sampled replay 388–408 tok/s on v2–v2.1), KV pool 551,473 tokens (v2.4–v2.6), BF16. PLE table in BF16, 4 probabilistic MTP drafts, PCIe, no NVLink. Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
 
 <a id="ob-ours-27b"></a>
 **This repo, previous (Qwen3.8-27B).** Live until 2026-12-05. Range over the six `typev2` prompt types at 1 stream (prose 130, numeric 507). FP8 KV, drafter in W4A16 with 7 drafts, PCIe, no NVLink. Patch set: [`qwen3.8-27b/`](qwen3.8-27b/).

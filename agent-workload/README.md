@@ -3,8 +3,8 @@
 Cross-model engineering notes distilled from three generations on **2× RTX 3090 over PCIe P2P (no NVLink)** serving **1–8 parallel coding agents** with 16K–262K contexts, tools, and multimodal inputs:
 
 1. **Qwen3.8-27B** (dense 48 GDN + 16 attention, AWQ-INT4 + DFlash-2, until 2026-12-05)
-2. **Qwen4-35B-A3B** (MoE 30 GDN + 10 QSA + NVMe PLE + MTP, 2026-12-05 → 12-19)
-3. **Muse Glimmer 1.5 30B** (dense 39 sliding-window + 13 global, NVFP4 + DFlash-2 + FP8 global KV, live since 2026-12-19)
+2. **Qwen4-35B-A3B** (MoE 30 GDN + 10 QSA + NVMe PLE + MTP, since 2026-12-05, live)
+3. **Muse Glimmer 1.5 30B** (dense 39 sliding-window + 13 global, NVFP4 + DFlash-2 + FP8 global KV, between 2026-12-19 and 12-22, kept to switch to)
 
 ---
 

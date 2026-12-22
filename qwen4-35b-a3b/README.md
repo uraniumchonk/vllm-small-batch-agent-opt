@@ -2,7 +2,7 @@
 
 vLLM and LMCache patches for **Qwen4-35B-A3B** (MoE with Gated DeltaNet, QSA sparse attention, a per-layer n-gram PLE table, and a 1-layer MTP head) served with MTP speculative decoding.
 
-> **v2.6 is live since 2026-12-23 07:02.** The 35B has been our production model since 2026-12-05 07:47, except 2026-12-19 13:33 → 2026-12-20 06:32, when [Muse Glimmer 1.5 30B](../muse-glimmer-1.5-30b/README.md) ran.
+> **v2.6 is live since 2026-12-23 07:02.** The 35B has been our production model since 2026-12-05 07:47, except while [Muse Glimmer 1.5 30B](../muse-glimmer-1.5-30b/README.md) ran: 2026-12-19 13:33 → 12-20 06:32, and 12-20 12:09 → 12-22 01:12.
 
 | Version | Live since | What it brought |
 |---|---|---|
@@ -101,7 +101,7 @@ v2.1 = v2 + patches 44–46 ([cards](vllm/pr71659-23ead69/README.md#cards-v21-pa
 
 The 1-request tok/s interval includes zero; aggregate at 4 requests 676.8 → 689.8 tok/s (+1.9%, one pass each), 0 errors in 81 requests in each pass ([results](results/README.md#v21-against-v2-2026-12-12-one-session)).
 
-v2.2 (2026-12-12 10:20 to 2026-12-13 00:27) = v2.1 + patches 47–48, two engine-exit fixes ([cards](vllm/pr71659-23ead69/README.md#cards-v22-patches-4748-in-production-since-2026-12-12)); they act only where v2.1 ended the engine. v2.3 (production 2026-12-13 00:28 to 12-19 13:33, and 12-20 06:32 to 12-22 14:49) = v2.2 + patch 49 ([card](vllm/pr71659-23ead69/README.md#cards-v23-patch-49-in-production-since-2026-12-13)): a request that computes its prompt holds about its prompt's KV blocks plus a fixed number instead of about twice its prompt's blocks. Neither was timed.
+v2.2 (2026-12-12 10:20 to 2026-12-13 00:27) = v2.1 + patches 47–48, two engine-exit fixes ([cards](vllm/pr71659-23ead69/README.md#cards-v22-patches-4748-in-production-since-2026-12-12)); they act only where v2.1 ended the engine. v2.3 (production 2026-12-13 00:28 to 12-19 13:33, 12-20 06:32 to 12:09, and 12-22 01:12 to 14:47) = v2.2 + patch 49 ([card](vllm/pr71659-23ead69/README.md#cards-v23-patch-49-in-production-since-2026-12-13)): a request that computes its prompt holds about its prompt's KV blocks plus a fixed number instead of about twice its prompt's blocks. Neither was timed.
 
 ### v2 against v1 (2026-12-11, one window)
 

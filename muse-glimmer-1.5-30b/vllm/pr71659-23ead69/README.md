@@ -7,7 +7,8 @@ the same base as [our Qwen4-35B-A3B set](../../../qwen4-35b-a3b/vllm/pr71659-23e
 Rig, flags and results: [model README](../../README.md). Written for
 Muse Glimmer 1.5 30B (NVFP4) with its DFlash-2 drafter on 2× RTX 3090, TP2, PCIe only; no attempt at
 generality. In our production from 2026-12-19 13:33 to 2026-12-20 06:30, in the form of this folder from
-20:11, together with [LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
+20:11, and again from 2026-12-20 12:10 to 2026-12-22 01:11, together with
+[LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
 
 ## Apply and build
 
