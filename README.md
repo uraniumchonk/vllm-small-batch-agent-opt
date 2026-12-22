@@ -10,7 +10,7 @@ llama.cpp and Ollama are made for one person's machine; stock vLLM is made for s
 | **This repo, on vLLM** | **studios, small companies, coding agents** | **1 to 8** |
 | Stock vLLM | servers | 256 or 1,024 by default |
 
-> **Live: Qwen4-35B-A3B v2.6**, 262K context, since 2026-12-23. An agent's next turn beside seven batch conversations starts after **0.36 s**; on v2.5 it was 0.94 s.
+> **Live: Qwen4-35B-A3B v2.6**, 262K context, since 2026-12-23. In a test beside seven batch conversations an agent's next turn had its first token after **0.36 s** in the median; on v2.5 after 0.94 s.
 >
 > **Muse Glimmer 1.5 30B** stays ready to switch to, and the set for **Qwen3.8-27B** is kept below.
 >
@@ -41,12 +41,12 @@ Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tab
 ### Agents beside batch work: v2.4 to v2.6
 
 - **v2.4** (12-22 14:49): the next turn of a chat starts sooner. The host work of the last turn is not repeated, and a turn starts at the end of the answer just written.
-- **v2.5** (12-22 17:55): batch work steps aside while somebody waits for an answer. The disk cache drops the agents' conversations last.
-- **v2.6** (12-23 07:02): the same order in the cache's memory and on the cards, where an agent's conversation stays for 15 s after its answer. Also repairs for a cache server that hangs and comes back, and for single requests that ended the engine.
+- **v2.5** (12-22 17:55): batch work, the jobs nobody waits for, steps aside while somebody waits for an answer. The disk cache drops the agents' conversations last.
+- **v2.6** (12-23 07:02): the same order in the cache's memory, and a card tier: an agent's conversation stays on the cards for 15 s after its answer. Also repairs for a cache server that hangs and comes back, and for single requests that could end the engine.
 
 ![Qwen4-35B-A3B: median first token of an agent's next turn beside seven batch conversations, 940 ms on v2.5, 665 ms on v2.6 with the card tier off, 359 ms on v2.6](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/qwen4_35b_agent_beside_batch_v25_v26_20261222.svg)
 
-*One agent with 127K to 159K tokens of context, 22 turns, one run per version, 2026-12-22.*
+*One agent with 127K to 159K tokens of context, 22 turns, a load made from document text, one run per version, 2026-12-22.*
 
 |  | v2.5 | v2.6 |
 |---|---:|---:|
@@ -56,7 +56,8 @@ Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tab
 | Batch work, all seven | **466 tok/s** | 444 tok/s |
 | Batch first token, median | **1.4&nbsp;s** | 2.3&nbsp;s |
 
-- **What it costs:** batch work writes 5% less while an agent is busy, and it nearly stops while the agent writes. Three batch answers fall from 757 to 27 tok/s together for that time; the agent's own answer rises from 230 to 392.
+- **What it costs:** batch work writes 5% less than on v2.5 while an agent is busy, and it nearly stops while the agent writes. In a test of v2.5 three batch answers fell from 757 to 27 tok/s together for that time; the agent's own answer rose from 230 to 392.
+- **Not better everywhere:** the worst of the 22 turns took 1,122 ms with the card tier and 940 ms without it.
 - **What it needs:** requests that say who they are, with `priority` and a tag for the cache ([how to send them](qwen4-35b-a3b/README.md#what-a-request-has-to-say)). Without them no request steps aside.
 - **v2.4 against v2.3:** the first token of 24 real turns went from 403 to **201 ms** in the median, and all 24 were faster ([tables](https://github.com/uraniumchonk/vllm-small-batch-agent-notes#an-agent-beside-batch-work)).
 
@@ -233,7 +234,7 @@ Port this, make no mistake.
 - **A pruned draft vocabulary can backfire on real agent text.** Cutting Glimmer's draft head to 64K shaved ~0.2–0.3 ms/step, but 1.6–2.0% out-of-vocab agent tokens cut 15-draft runs short; returning to the full draft head raised acceptance +7.2% (3.435 → 3.683 tok/check) and freed 98 MiB/card.
 - **The 20 GB PLE table does not need to sit in RAM (35B).** Reading rows from NVMe off the critical path matched pinned RAM on a 12-core CPU; fewer cores or slower SSDs differ ([details](qwen4-35b-a3b/README.md#before-you-change-these-for-your-machine)).
 - **Priority in the queue is not enough for agents beside batch work.** Batch work also takes the steps, the places, the cache and the free blocks on the cards, so each needs its own rule ([field notes](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md#11f-qwen4-35b-a3b-v24-to-v26-agents-beside-batch-work-2026-12-22-to-2026-12-23)).
-- **Pictures of a chat travel again with every turn.** Send each once and then by name with vLLM's own `--allowed-local-media-path`: a turn with 27 pictures went from 304 to 111 ms on a small test engine ([how, and the trap](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md#pictures-and-videos-send-them-once)).
+- **Pictures of a chat travel again with every turn.** Send each once and then by name with vLLM's own `--allowed-local-media-path`: with four programs between client and engine, a turn with 27 pictures went from 304 to 111 ms on a small test engine. Straight to the engine it saved nothing with six pictures ([how, and the trap](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md#pictures-and-videos-send-them-once)).
 - **MoE runs do not repeat bit for bit (35B).** Same-server repeats matched in 0 of 560 positions unless deterministic alignment (`E069`, 18–23% cost) is enabled; compare patches against a measured rerun floor.
 - **Prefix caching + microbatches (`--enable-dbo`) can read stale KV on same-step hits.** Because `--enable-dbo` runs one half of each layer before the other, a short request hitting blocks that another request was filling in the same step answered from stale KV in **5 of 10 pairs** on Glimmer v1 (fixed by patch 14 in v1.1 so such hits wait one step; empty any LMCache store written during an affected run).
 - **Silent KV corruption &amp; compiler/profiler traps.** Hybrid CoW de-duplication by `(device, data_ptr())` skipped shared views (`E031`); `torch.compile` froze trace-time shape checks (`E006a → E006c`); `nsys --cuda-graph-trace=node` inflated graph launches 58 → 954 µs.
