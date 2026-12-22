@@ -99,5 +99,12 @@ instance, and an old KV store read by a new build, are in [validation](validatio
   tok/s per stream; +18–41% is the batch's aggregate tok/s. At 1 stream, decode tok/s
   is +57–65% (numeric 312 → 507, code 269 → 434). The live server's 4-stream per-stream
   change that day was +5.0% to +14.5%, a different pair.
+- **A test store that is too small or not empty (2026-12-22).** Two builds of the 35B beside seven batch
+  conversations: with a disk store of 30 GB that held 17 GB of an earlier window, batch work wrote 282 and
+  96 tok/s; with an empty store of 120 GB 466 and 465. Empty the store before each arm and write down
+  how much each arm read back.
+- **The cost of a reservation measured on a small pool (2026-12-22).** Keeping an agent's blocks on the
+  cards cost batch work about half of its speed on a one-card test engine and 5% on the two real cards.
+  The agent held 40% to 50% of the small pool. Measure such a cost on the pool you serve with.
 - **Same kind of instance, and an old store read by a new build:**
   [validation](validation.md).

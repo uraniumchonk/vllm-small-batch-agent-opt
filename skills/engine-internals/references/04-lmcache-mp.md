@@ -81,6 +81,16 @@ Measured (E012, E013, E014):
   figure is the 0.28 setup.
 - A test instance whose KV layout differs from production must use its own server or L2
   directory; otherwise it writes objects of another layout into the shared L2 namespace.
+- 2026-12-22, eviction by class (E116, E118): stock 0.5.6 keeps one LRU list per tier, counts only a real
+  read from the disk as a use, orders by file time after a restart and drops the head of a prompt
+  first. With `LMCACHE_MEOW_TIER=1` what requests tagged `{"lmcache.meow_tier": 0}` used last is dropped
+  last. Its own quotas per cache salt (`IsolatedLRU`) live in memory only, and a salt without a quota has
+  the limit 0 (code read, not run).
+- 2026-12-22, a server that hangs and comes back (E117): it finishes copies that the engine has given
+  up, into or out of blocks that belong to another request by then. Stock 0.5.6 has no guard. Look in
+  the engine log for the server reported unhealthy, and empty the store if it happened without E117.
+- 2026-12-23: the server keeps an event log for subscribers, up to 3.1 GB. `--kv-event-log-size 0` turns
+  it off when nothing follows the cache.
 
 ## Checking correctness
 

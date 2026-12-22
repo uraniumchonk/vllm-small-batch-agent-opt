@@ -1,10 +1,10 @@
 # Qwen4-35B-A3B results
 
-Every number below was recounted from the raw result files of the run it names (sweep and bench JSON, Prometheus counters, engine and LMCache logs)—2026-12-05 for the initial tables, and 2026-12-11 for the v2 section (whole-stack tables from one 2026-12-11 window; lever rows from the 2026-12-10/11 windows named in the cards), and 2026-12-12 for the v2.1 section (replay records of one session).
+Every number below was recounted from the raw result files of the run it names (sweep and bench JSON, Prometheus counters, engine and LMCache logs)—2026-12-05 for the initial tables, and 2026-12-11 for the v2 section (whole-stack tables from one 2026-12-11 window; lever rows from the 2026-12-10/11 windows named in the cards), 2026-12-12 for the v2.1 section (replay records of one session), and 2026-12-23 for the v2.4 to v2.6 section. Lines marked "from our records" were taken from the lab's written record and not recounted.
 
 Rig and flags: [`qwen4-35b-a3b/README.md`](../README.md#test-rig) · Patch cards: [vLLM](../vllm/pr71659-23ead69/README.md) · [LMCache](../lmcache/v0.5.6/README.md)
 
-[v2 vs v1](#v2-against-v1-2026-12-11-one-window) · [Baselines](#speed-against-the-baselines-2026-12-05-one-window-one-run-per-level) · [Step ladder](#step-time-at-one-request-by-stage) · [typev2](#per-prompt-type-typev2-against-the-qwen38-27b-2026-12-05) · [PLE FP8/BF16](#ple-table-fp8-vs-the-official-bf16-table-warm-and-cold-page-cache-2026-12-05) · [MoE noise](#run-to-run-noise-on-this-moe-model) · [NVMe/RAM](#ple-table-on-nvme-vs-in-ram-2026-12-05-two-runs-per-arm) · [Turns](#agent-turns-a-short-turn-on-a-long-cached-history-2026-12-05) · [Experiments](#experiments)
+[v2.4 to v2.6](#agents-beside-batch-work-v24-to-v26-2026-12-22) · [v2 vs v1](#v2-against-v1-2026-12-11-one-window) · [Baselines](#speed-against-the-baselines-2026-12-05-one-window-one-run-per-level) · [Step ladder](#step-time-at-one-request-by-stage) · [typev2](#per-prompt-type-typev2-against-the-qwen38-27b-2026-12-05) · [PLE FP8/BF16](#ple-table-fp8-vs-the-official-bf16-table-warm-and-cold-page-cache-2026-12-05) · [MoE noise](#run-to-run-noise-on-this-moe-model) · [NVMe/RAM](#ple-table-on-nvme-vs-in-ram-2026-12-05-two-runs-per-arm) · [Turns](#agent-turns-a-short-turn-on-a-long-cached-history-2026-12-05) · [Experiments](#experiments)
 
 Conventions on this page:
 
@@ -14,6 +14,130 @@ Conventions on this page:
 - **Rig & unpublished code:** all runs are on one machine, one pair of RTX 3090 on PCIe (no NVLink), vLLM PR #71659 tree. Measured trees also held E059 (published 2026-12-06 as patch 27) and unpublished E079 research code (direction files with multiple candidate sets, activation capture, norm-preserving and rank-k rows); neither was switched on in any run here.
 
 ---
+
+## Agents beside batch work, v2.4 to v2.6 (2026-12-22)
+
+Everything in this section went straight to the engine on the two RTX 3090, with other work on the machine's processor, unless a line says otherwise. The versions are v2.4 (12-22 14:49), v2.5 (12-22 17:55) and v2.6 (since 12-23 07:02).
+
+![Qwen4-35B-A3B: median first token of an agent's next turn beside seven batch conversations, 940 ms on v2.5, 665 ms on v2.6 with the card tier off, 359 ms on v2.6](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/qwen4_35b_agent_beside_batch_v25_v26_20261222.svg)
+
+### The agent's next turn beside seven batch conversations
+
+|  | v2.5 | v2.6, card tier off | v2.6 |
+|---|---:|---:|---:|
+| First token, median | 940&nbsp;ms | 665&nbsp;ms | **359&nbsp;ms** |
+| First token, 9 in 10 under | 1,175&nbsp;ms | 757&nbsp;ms | **625&nbsp;ms** |
+| First token, worst | 1,524&nbsp;ms | **940&nbsp;ms** | 1,122&nbsp;ms |
+| Turns still on the cards, of 22 | 1 | 0 | **19** |
+| Chunks read back from memory | 2,954 | 5,748 | **744** |
+| Chunks read back from disk | 2,506 | 0 | 0 |
+| Batch work, tok/s | **466** | 465 | 444 |
+| Batch answers begun | 182 | **184** | 174 |
+| Batch first token, median | 1.4&nbsp;s | 1.4&nbsp;s | 2.3&nbsp;s |
+| Batch first token, worst | **12.5&nbsp;s** | 18.7&nbsp;s | 13.6&nbsp;s |
+
+- **Agent:** priority 0 and tagged, 126,882 to 158,772 tokens, back 1 to 28 s after each answer, 22 turns that count.
+- **Batch:** seven conversations, prompts of 45K to 130K tokens, answers of 300 to 700.
+- **Each version:** one run of 200 s, 23:22 to 23:46, the same sizes and pauses, LMCache with 24 GB of memory and an empty disk store of 120 GB. The test engine's KV pool was 527,200 tokens. No request failed.
+
+Beside longer batch answers (prompts of 60K to 165K tokens, answers of 600 to 2,000, the agent at 167K to 200K). v2.5 was not run on this load:
+
+|  | v2.6, card tier off | v2.6 |
+|---|---:|---:|
+| Turns that count | 22 | 23 |
+| First token, median | 733&nbsp;ms | **327&nbsp;ms** |
+| First token, 9 in 10 under | 938&nbsp;ms | **673&nbsp;ms** |
+| First token, worst | 1,664&nbsp;ms | **965&nbsp;ms** |
+| Turns still on the cards | 0 | **19** |
+| Batch work, tok/s | **621** | 592 |
+| Batch first token, median | **5.0&nbsp;s** | 7.3&nbsp;s |
+
+### While the agent writes (v2.5)
+
+One engine, `VLLM_MEOW_ASIDE` off, on, on, off. The agent's answer has 900 tokens; tok/s:
+
+| Batch answers | Run | Agent, off | Agent, on | Batch together, off | Batch together, on |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 322 | **404** | 385 | 22 |
+| 1 | 2 | 322 | **399** | 311 | 22 |
+| 3 | 1 | 226 | **375** | 775 | 25 |
+| 3 | 2 | 234 | **408** | 739 | 30 |
+| 6 | 1 | 159 | **369** | 993 | 50 |
+| 6 | 2 | 163 | **374** | 1,005 | 46 |
+
+While a batch prompt of 60,000 tokens is read:
+
+|  | Off, run 1 | Off, run 2 | On, run 1 | On, run 2 |
+|---|---:|---:|---:|---:|
+| Agent's first token | 5.00&nbsp;s | 4.93&nbsp;s | **0.59&nbsp;s** | **0.59&nbsp;s** |
+| Batch prompt read after | **6.3&nbsp;s** | **6.2&nbsp;s** | 8.1&nbsp;s | 8.3&nbsp;s |
+| Longest pause in the agent's answer | **34&nbsp;ms** | **38&nbsp;ms** | 190&nbsp;ms | 207&nbsp;ms |
+
+This was a build of v2.5 before `VLLM_MEOW_ROOM` was added. All places or all blocks taken by batch work, first token of a request that goes first:
+
+| Case | Without the rule | With it |
+|---|---:|---:|
+| 8 of 8 places, small test engine | 10.1&nbsp;s | **0.37&nbsp;s** |
+| All KV blocks, small test engine | 18.1&nbsp;s | **0.40&nbsp;s** |
+| 8 of 8 places, two cards, v2.5 | not measured | 102&nbsp;ms |
+| 8 of 8 places, two cards, v2.6 | not measured | 88&nbsp;ms |
+
+One reading each. The small test engine has four layers of the model on one RTX 3090. The two-card readings were taken right after the versions went live.
+
+### The next turn: v2.4 against v2.3
+
+The same requests to the engine before (13:29) and after (14:50) the switch, medians:
+
+|  | v2.3 | v2.4 |
+|---|---:|---:|
+| First token, 24 turns of real conversations | 403&nbsp;ms | **201&nbsp;ms** |
+| The 14 turns with pictures | 397&nbsp;ms | **196&nbsp;ms** |
+| The 10 turns with text only | 437&nbsp;ms | **235&nbsp;ms** |
+| First token, 9 in 10 under | 1,733&nbsp;ms | **1,519&nbsp;ms** |
+| Next turn after an answer, 16 turns | 189&nbsp;ms | **71&nbsp;ms** |
+| Tokens computed for that next turn | 610 | **270** |
+
+- 24 of 24 turns were faster, by 48% in the median. 8 conversations of 38K to 158K tokens, not published.
+- A test engine of v2.4 at 13:21, a few minutes before the v2.3 reading, had 233 ms, 24 of 24 faster.
+
+Writing alone, tok/s per request, median. Short runs of real conversations, four rounds each. v2.3 and v2.4 were read on the live engine, v2.5 and v2.6 on test engines:
+
+| Requests | v2.3 | v2.4 | v2.5 | v2.6 |
+|---:|---:|---:|---:|---:|
+| 1 | 330 | 371 | 338 | 367 |
+| 2 | 311 | 303 | 311 | 355 |
+| 4 | 216 | 244 | 244 | 256 |
+| 8 | 162 | 170 | 176 | 175 |
+
+An earlier build of v2.5 read 298, 291, 217 and 161 the same day, so these runs do not separate the versions.
+
+Drafts per step, real conversations at once, tok/s together, median of three:
+
+| Requests | 2 drafts | 3 drafts | Change |
+|---:|---:|---:|---:|
+| 3 | 625 | **733** | +17.2% |
+| 4 | 863 | 866 | +0.4% |
+| 5 | 765 | 753 | −1.6% |
+| 6 | 918 | 893 | −2.7% |
+| 7 | 894 | 918 | +2.7% |
+
+v2.4 to v2.6 take 3 drafts at 3 and 4 requests.
+
+### What the disk cache drops (v2.5)
+
+A replay of 88,944 recorded requests, 2026-12-16 to 12-22, through the eviction rule. Simulated. A lost turn is one of an agent that reads 10,000 tokens or more again. The last two columns count all tokens read again:
+
+| Rule | Lost turns | Agents, tokens | Batch, tokens |
+|---|---:|---:|---:|
+| One LRU list, stock LMCache | 33 | 2.31&nbsp;M | 0.50&nbsp;M |
+| Every use counts, tail first | 24 | 1.68&nbsp;M | 0.48&nbsp;M |
+| + 50 GB kept for agents | 20 | 1.47&nbsp;M | 0.48&nbsp;M |
+| + 100 GB | 9 | 0.73&nbsp;M | 0.48&nbsp;M |
+| + 125 GB | 7 | 0.54&nbsp;M | 0.48&nbsp;M |
+| **+ 150 GB, since v2.5** | **7** | 0.52&nbsp;M | 0.48&nbsp;M |
+| + 200 GB | 7 | 0.50&nbsp;M | 0.48&nbsp;M |
+
+The memory tier (v2.6, 8 GB for 30 minutes), in a replay of 92,124 requests of the same week: the agents read 146 GB from the disk instead of 313, batch work 3,710 instead of 3,463 (from our records).
 
 ## v2.1 against v2 (2026-12-12, one session)
 
@@ -226,7 +350,9 @@ The 27B ran DFlash2 K=7 on 11-28. On the 35B the baseline has MTP off, the DFlas
 - **Correction (2026-12-05):** the DFlash2 `chitchat` n1 cell first read 146.9 (average of one stream's decode and the other repeat's aggregate stand-in); `224.5*` is the aggregate for both repeats.
 - `realjob` and `chitchat` use our own records (not reproducible outside our machine).
 
-## PLE table: FP8 vs the official BF16 table, warm and cold page cache (2026-12-05)
+<a id="ple-table-fp8-vs-the-official-bf16-table-warm-and-cold-page-cache-2026-12-05"></a>
+
+## PLE table: FP8 vs the official BF16 table (2026-12-05)
 
 Same full set; only the PLE table file differs (FP8 20.48 GB, BF16 ~41 GB, both on the faster NVMe). Warm order: FP8, BF16, BF16, FP8; cold arms evicted both tables from the page cache right before running. Aggregate tok/s at 1 to 8 requests; the last two columns at 1 request:
 
@@ -323,6 +449,13 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 | E106f | A QSA prefill logits budget that does not fit ends the engine | Adopted: the budget is halved instead |
 | E106g | Resumed requests ended the engine on E083's inblock guard | Adopted: such a chunk takes one token, off the grid |
 | E106h | With B4, a computed prompt held about twice its prompt's KV blocks | Adopted: side blocks only where LMCache stores, returned when stored |
+| E115 | The next turn of a chat; batch work that steps aside | v2.4: E115a, d, e, f, g, l<br>v2.5: E115i, j, k, m<br>Not adopted: E115b, c, h |
+| E116 | The disk cache drops conversations by class | Adopted in v2.5 |
+| E117 | A cache server that hangs and comes back writes over other prompts | Fixed in v2.6 |
+| E118 | The same classes in the cache's memory | Adopted in v2.6 |
+| E119 | An agent's conversation stays on the cards for 15&nbsp;s | Adopted in v2.6 |
+| E120 | Repairs from upstream, and requests that ended the engine | Adopted in v2.6 |
+| E122 | The card memory of an ended engine | Fixed in v2.6: free within seconds |
 
 <details>
 <summary><strong>Deciding numbers of each experiment</strong></summary>
@@ -354,6 +487,11 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 - **E106f**: engine at 512 MiB, utilization 0.92: failing case 10/10; E106f card *Outcome: Adopted (v2.2): the budget is halved instead*
 - **E106g**: engine: 0 exits, 4 preemptions per session; CPU: 0 guard errors; E106g card *Question: Resumed requests ended the engine on E083's inblock guard (4 exits in production, 12-12); Outcome: Adopted (v2.2): such a chunk takes one token, off the grid*
 - **E106h**: engine: 92-block prompt 210 → 118 blocks held; CPU: 100 PASS, 0 FAIL; E106h card *Question: With B4, a computed prompt held about twice its prompt's KV blocks (side blocks LMCache never stores); Outcome: Adopted (v2.3): side blocks only where LMCache stores, returned when stored*
+- **E115h**: a full prompt step 415 ms, 30 ms less; a step of 1,400 tokens 18 ms more *(from our records)*
+- **E115k**: 8 of 8 places taken: 10.1 → 0.37&nbsp;s *(small test engine)*
+- **E117**: 59 of 59 late objects held another prompt's state → 0 *(small test engine, from our records; [field notes](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md#11f-qwen4-35b-a3b-v24-to-v26-agents-beside-batch-work-2026-12-22-to-2026-12-23))*
+- **E119**: first token beside seven batch conversations 665 → 359&nbsp;ms; batch work 465 → 444 tok/s
+- **E122**: 6.9 GiB per card held for 120 to 150 s → free within seconds *(from our records)*
 
 </details>
 
@@ -370,3 +508,4 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 - **v2.1 (2026-12-12):** no NLL or KL comparison either. E106c's tile table is not bit-identical to the default table (card: error against an fp32 reference the same); the head fix changes draft rows only.
 - **v2.2 (2026-12-12):** not timed (the two fixes act only where v2.1 ended the engine). E106g's multimodal path on a real engine (CPU only).
 - **v2.3 (2026-12-13):** not timed (no change of speed per request expected). E106h with mixed production traffic over days, image prompts on a GPU engine (CPU arms only), and a preemption of a request that has already written output on this build.
+- **v2.4 to v2.6 (2026-12-22, 12-23):** the temperature-0 sweep, `typev2` and the sampled replay were not run. More than one run per version of the agent beside batch work, two agents at once on the two cards, and v2.5 beside the longer batch answers were not measured either.

@@ -104,7 +104,13 @@ are about to touch, then the layers directly above and below it.
    lies inside a block holds one side block per Mamba group to the request's end, though LMCache
    (`LMCACHE_MEOW_CKPT_K=4`) stores only every 4th boundary and the prompt's last full block, so a
    computed prompt holds about twice its prompt's KV blocks; E106h takes side blocks only where
-   the connector stores and returns them when stored (a 92-block prompt: 210 → 118 blocks).
+   the connector stores and returns them when stored (a 92-block prompt: 210 → 118 blocks). Since
+   2026-12-14 we run `LMCACHE_MEOW_CKPT_K=16`. 2026-12-22 (v2.5): every request of a step waits for the
+   whole step, and with more requests fewer tokens are drafted for each, so batch work beside an agent
+   halves its speed; E115j leaves batch work out of most steps while a request with priority 0 can run,
+   and E115k takes the place or the blocks of the newest lower-priority one. 2026-12-23 (v2.6): a free block
+   keeps its content until it is handed out, so between two turns batch work takes an agent's blocks;
+   E119 hands them out last for 15 s and admits batch work only beside them, at most half of the pool.
 
 9. **Muse Glimmer 1.5 30B (dense, sliding windows, DFlash-2)** -> the
    [model README](../../muse-glimmer-1.5-30b/README.md) and [its cards](../../muse-glimmer-1.5-30b/vllm/pr71659-23ead69/README.md). What differs from the

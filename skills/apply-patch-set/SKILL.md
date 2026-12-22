@@ -143,8 +143,29 @@ speculative config are in the
 - E106h (patch 49, 2026-12-13) has two switches, both unset by default (unset = patch 48's
   behaviour), active only with E084's `VLLM_MEOW_KV_B4=1`: set `VLLM_MEOW_KV_B4_K` to the
   connector's `LMCACHE_MEOW_CKPT_K`. `VLLM_MEOW_KV_B4_FREE=1` turns on only with a connector that
-  pins the blocks its store ops read; with this repo's LMCache series the start line "E106h B4 free
-  rule ..." reads `off (the connector does not pin the blocks of its store ops)`.
+  pins the blocks its store ops read: set `LMCACHE_MEOW_OFFER_PIN=1` (LMCache patch E093, in this repo
+  since 2026-12-23). Without it the start line "E106h B4 free rule ..." reads `off (the connector does
+  not pin the blocks of its store ops)`.
+
+Qwen4-35B-A3B v2.4 to v2.6 (vLLM patches 50–65, LMCache patches 10–20; in our production, v2.6 since
+2026-12-23 07:02). All switches and flags with their values are in the
+[model README](../../qwen4-35b-a3b/README.md#production-environment-switches). What to know before the first
+start:
+- **Flags that changed since v2.3:** `--scheduling-policy priority`, a third draft at 3 and 4 requests
+  (`[[1,2,4],[3,4,3],[5,512,2]]`), prefill graphs up to 1,088 tokens. LMCache server: `--kv-event-log-size 0`.
+- **The front has to send two fields.** `VLLM_MEOW_ASIDE`, `VLLM_MEOW_ROOM` and `VLLM_MEOW_CARD_TIER` go by the
+  request's `priority` (0 for an agent somebody waits for, 1 for batch work), and
+  `LMCACHE_MEOW_TIER` by `kv_transfer_params: {"lmcache.meow_tier": 0}` on the agent's requests. Our
+  scheduler writes them and is not in this repo. Ask your human which program can do it in their
+  setup, and let that program drop the same fields from callers
+  ([details](../../qwen4-35b-a3b/README.md#what-a-request-has-to-say)). Without the fields
+  no request steps aside, and the cache treats all conversations as batch work.
+- **Reserves belong to your disk and memory.** 150 GB of a 1,000 GiB disk store and 8 of 24 GB of memory
+  are ours.
+- **`--allowed-local-media-path` only if you use it.** While its folder is missing, the engine refuses
+  every request with a picture. Make the folder before the engine starts.
+- **Check that it works:** fill all eight places with requests of priority 1 and long answers, then
+  send one with priority 0. Its first token came after 88 ms on our two cards (one reading).
 
 - The target keeps `--attention-backend FLASHINFER`; only the drafter moves to Triton.
 - E014 without `--separate-object-groups` on the server reads the null block id as
