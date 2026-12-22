@@ -9,7 +9,8 @@ Scope: written for Qwen4-35B-A3B (W4A16 experts, FP8 PLE table) with its MTP hea
 2× RTX 3090, TP2, PCIe only; no attempt at generality.
 
 We run this tree with the precompiled vLLM library of the merge base (E065a exists for that). In
-our production since 2026-12-05 07:47, except 2026-12-19 13:33 to 2026-12-20 06:32 ([Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md) ran), together with [LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
+our production since 2026-12-05 07:47, except while [Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md) ran
+(2026-12-19 13:33 to 12-20 06:32, and 12-20 12:09 to 12-22 01:12), together with [LMCache 0.5.6](../../lmcache/v0.5.6/README.md).
 
 | Patch | Switch | In production |
 |---|---|---|
@@ -163,14 +164,16 @@ turns it off); E106f is on by default and acts only when a QSA prefill logits bu
 (`VLLM_MEOW_QSA_WS_GUARD=0` turns it off). E106g runs only with E083's `inblock`. E106h acts only
 with E084's B4 and its own switches set; with both unset nothing changes. E115i and E120a to E120d are
 repairs without a switch. E115k has one part without a switch: under `--scheduling-policy priority` a
-request whose cache load failed gives its reservation back. E115f acts with E083's `lmcgate`, and
-E115d lowers the shortest text that E083's `tokmemo` keeps.
+request whose cache load failed gives its reservation back. E115f acts with E083's `lmcgate`. E115d
+lowers the shortest text that E083's `tokmemo` keeps, and `VLLM_MEOW_TURN=1` (every part) now has
+`hostmemo` in it.
 
 2026-12-11 (v2): production moved to this series' patches 28–43 (E100–E106) on 2026-12-11 06:05,
 back to patches 1–27 at 07:54 after broken replies, and to patches 28–43 again at 09:51 (live until
 v2.1 replaced it on 2026-12-12 06:18).
 The broken replies came from LMCache state shared by the two builds, not from these patches
-(model README, first paragraph); the store is now emptied at every switch between builds.
+(model README, older versions); the store is now emptied at every switch between builds whose stored
+state differs. v2.5 and v2.6 kept it.
 The v2 production switches are E100 (`=32`), E105c, E105f, E105g, E105h, E105i, E105k, E105n and
 E106; E105b, E105d, E105e, E105j, E105l and E105m are research code that production leaves off
 (cards below say what each measured). v2 also changed the speculative config: MTP 4 drafts at 1–2
@@ -1461,9 +1464,10 @@ entry 2026-12-23.
 - Files: new `v1/engine/meow_late.py`, new `meow_tune.py`, `v1/engine/core.py`.
 - Problem: a short request that arrives while a long prompt is read waits for two long steps, not for
   one. Two steps are in flight, and the second is chosen when the first starts.
-- Change: the step after a long one is chosen m ms before the long one should end. A request that
-  arrived in the meantime is in it. The time of a step is learned from the steps before; only steps
-  of 150 ms and more are waited for.
+- Change: the step after a long one is chosen shortly before the long one should end: m ms, or 8% of
+  its time when that is more (33 ms for a step of 415 ms). A request that arrived in the meantime is
+  in it. The time of a step is learned from the steps before; only steps of 150 ms and more are waited
+  for.
 - `VLLM_MEOW_TUNE=<json file>` (test tool, leave it unset): settings to change while the engine
   runs, read again when the file changes.
 - Measured: only together with patch 51's `VLLM_MEOW_MIX_ALONE=1`, and on another model
@@ -1520,7 +1524,8 @@ entry 2026-12-23.
 - Written by: Claude.
 
 ### E115d A long chat's next turn reuses the host work of the last one
-- Switch: part `hostmemo` of `VLLM_MEOW_TURN` (E083); off unless named.
+- Switch: part `hostmemo` of `VLLM_MEOW_TURN` (E083), off unless named. `VLLM_MEOW_TURN=1` names every
+  part, so it switches this one on, too. The memo of token ids needs the part `tokmemo` beside it.
 - Files: new `v1/core/meow_hash_memo.py`, new `multimodal/media/meow_known.py`, `meow_turn.py`,
   `meow_lmcgate.py`, `entrypoints/launchers/api_server/app_state.py`, `multimodal/hasher.py`,
   `multimodal/media/image.py`, `multimodal/media/video.py`, `multimodal/parse.py`,
@@ -1538,8 +1543,8 @@ entry 2026-12-23.
   - A picture or a video that was decoded before with the same settings is decoded again only when
     somebody asks for its pixels. A 20 s clip in 720p took 2.0 to 2.3 s on every turn.
   - Request bodies are parsed by msgspec, and by `json.loads` when msgspec refuses them.
-- **Use it only with a chat template you trust.** The server's own template runs outside jinja2's
-  sandbox. A template that a request brings along stays inside.
+- **Use it only with a chat template you trust.** The one given with `--chat-template` runs outside
+  jinja2's sandbox. A template that a request brings along stays inside.
 - Measured (2026-12-22, small test engine, 60 turns of 12 real conversations, prompt median 81,000
   tokens with 891 new, together with E115e; v2.3 against this): first engine step after 66.0 and
   14.3 ms, first text after 92.0 and 39.9 ms (medians).
@@ -1547,9 +1552,11 @@ entry 2026-12-23.
   404 picture and video cases gave the same hashes and ids with and without the memo.
 - Cost: memory of the server process, bounded: 256 MiB of token ids (`VLLM_MEOW_TURN_TOKMEMO_MB`), 64
   prompts of hashes, 16,384 known pictures (about 7 MB).
-- Signs it is off or broken: at start `hostmemo: the server's chat template runs outside the sandbox`
-  and `hostmemo: request bodies are parsed by msgspec`. A line `hostmemo: unknown
-  _encode_chat_segments` means the tokenizer's code is another version and is left as it is.
+- Signs it is off or broken: at start `hostmemo: request bodies are parsed by msgspec` and `hostmemo: a
+  chat's segments are encoded into one array; message parts shared`. `hostmemo: the server's chat
+  template runs outside the sandbox` comes only with `--chat-template`, which our command does not
+  have. A line `hostmemo: unknown _encode_chat_segments` means the tokenizer's code is another version
+  and is left as it is.
 - At the next upstream version: compare the Qwen4 encoder (`_encode_chat_segments`), the hasher, and
   what goes into a block hash. A new input of the hash has to be compared in `meow_hash_memo.py`, or
   two different prompts share blocks.
@@ -1602,8 +1609,8 @@ entry 2026-12-23.
   up to 1,087 tokens of the last answer again.
 - Change: a running request keeps the state at the last multiple of 64 tokens. The state is cached
   when the request ends, not when LMCache lets go of its blocks.
-- Measured on 2× RTX 3090: the table of v2.4, last two rows. Kept states were equal bit for bit to
-  computed ones in two test sessions.
+- Measured on 2× RTX 3090: the table of v2.4, last two rows. Where a kept position is also the end of
+  a block, the state was equal bit for bit to the one that vLLM saves there (two test sessions).
 - Cost: one block per recurrent group (4) for each running request, for some steps two. No state is
   kept when less than an eighth of the pool is free (E119 lowers this for agents).
 - Limits: not kept for streaming input. Only on the cards: LMCache still stores whole chunks.
@@ -1623,8 +1630,8 @@ entry 2026-12-23.
 - Problem: in a large prompt step the card does nothing else while a layer's output crosses to the
   other card.
 - Change: the rows cross in pieces, and the layer's last mix works on the pieces that have landed.
-- Measured on 2× RTX 3090, 2026-12-22: a full prompt step gained 30 ms of 415, a step of 1,400 tokens
-  lost 18 ms.
+- Measured on 2× RTX 3090, 2026-12-22, pieces of 1,088 rows: a full prompt step took 389 ms in place of
+  419 (medians of 18), a step of 1,400 tokens 181 ms in place of 163 (medians of 6).
 - Why it is off: the steps of a chat's next turn are of the second kind, and the code is delicate.
 - How a fault looks: when the other card never sends, the process ends after about 80 s with a CUDA
   launch failure. That is on purpose: going on would add old rows.
@@ -1649,7 +1656,7 @@ batch work. The engine needs `--scheduling-policy priority`.
 | prompt_logprobs of a prompt over about 1,000 tokens | answered |
 | more than 1,024 allowed_token_ids | HTTP 400 |
 | more than 1,024 tokens in logit_bias | HTTP 400 |
-| more than 127 stop_token_ids | HTTP 400 |
+| more than 128 stop_token_ids, the model's own counted | HTTP 400 |
 | the largest seed with n above 1 | answered |
 
 - Change: the scores of a prompt are computed 32 rows at a time (1,024 before, which took 486 MiB at
@@ -1673,16 +1680,16 @@ batch work. The engine needs `--scheduling-policy priority`.
   of the time, and not in the first second. Batch prompts are read one block a step. Batch work goes
   on when somebody who goes first has waited to start for more than a second: it may hold what that
   one needs.
-- Measured on 2× RTX 3090, 2026-12-22 16:14 to 16:17, one engine, off / on / on / off. The agent's
-  answer beside n batch answers, tokens/s (mean of the two runs):
+- Measured on 2× RTX 3090, 2026-12-22 16:14 to 16:17, one engine (a build of v2.5 without E115k),
+  off / on / on / off. The agent's answer beside n batch answers, tokens/s (mean of the two runs):
 
 | Batch answers beside it | Agent, off | Agent, on | Batch together, off | Batch together, on |
 |---:|---:|---:|---:|---:|
-| 1 | 322 | 402 | 348 | 22 |
-| 3 | 230 | 392 | 757 | 28 |
-| 6 | 161 | 372 | 999 | 48 |
+| 1 | 322 | 401 | 348 | 22 |
+| 3 | 230 | 392 | 757 | 27 |
+| 6 | 161 | 371 | 999 | 48 |
 
-- Beside a batch prompt of 60,000 tokens the agent's first text came after 0.59 s in place of 4.97 s.
+- Beside a batch prompt of 60,000 tokens the agent's first text came after 0.59 s in place of 4.96 s.
   The batch prompt was read after 8.2 s in place of 6.3 s, and the longest pause in the agent's
   answer was 190 and 207 ms in place of 34 and 38.
 - Cost: batch work nearly stands still while an agent writes. With no agent there it loses nothing.
@@ -1747,7 +1754,8 @@ repairs of which three come from upstream.
   - Blocks that a request with priority 0 used are handed out last for the given seconds, at most
     half of the pool. When there is more, the oldest turn goes as a whole.
   - Batch work is let in only when it fits beside them. A smaller batch request may go ahead of one
-    that does not fit. This part is needed: with the order alone 0 of 22 turns were still there.
+    that does not fit. This part is needed: with the order alone 0 of 22 turns were still there (small
+    test engine).
   - A batch request waits 120 s for this at most, all its waits together.
 - Measured on 2× RTX 3090, 2026-12-22 23:22 to 23:46: one agent of 127,000 to 159,000 tokens that comes
   back 1 to 28 s after each answer (22 turns), beside seven batch conversations. 200 s per arm, same
