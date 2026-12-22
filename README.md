@@ -10,7 +10,7 @@ llama.cpp and Ollama are made for one person's machine; stock vLLM is made for s
 | **This repo, on vLLM** | **studios, small companies, coding agents** | **1 to 8** |
 | Stock vLLM | servers | 256 or 1,024 by default |
 
-> **Live: Qwen4-35B-A3B v2.6**, 262K context, since 2026-12-23. In a test beside seven batch conversations an agent's next turn had its first token after **0.36 s** in the median; on v2.5 after 0.94 s.
+> **Live: Qwen4-35B-A3B with our patch set v2.6**, 262K context, since 2026-12-23. In a test beside seven batch conversations an agent's next turn had its first token after **0.36 s** in the median; on v2.5 after 0.94 s.
 >
 > **Muse Glimmer 1.5 30B** stays ready to switch to, and the set for **Qwen3.8-27B** is kept below.
 >
@@ -46,7 +46,7 @@ Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tab
 
 ![Qwen4-35B-A3B: median first token of an agent's next turn beside seven batch conversations, 940 ms on v2.5, 665 ms on v2.6 with the card tier off, 359 ms on v2.6](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/raw/main/images/qwen4_35b_agent_beside_batch_v25_v26_20261222.svg)
 
-*One agent with 127K to 159K tokens of context, 22 turns, a load made from document text, one run per version, 2026-12-22.*
+*Synthetic load: one agent with 127K to 159K tokens of context, 22 turns, one run per version, 2026-12-22.*
 
 |  | v2.5 | v2.6 |
 |---|---:|---:|
@@ -186,7 +186,7 @@ Builds on similar consumer GPUs, ours and other people's, at 1 request. Each row
 <summary>Details and sources</summary>
 
 <a id="ob-ours-glimmer"></a>
-**This repo, kept to switch to (Muse Glimmer 1.5 30B, v4).** Live from 2026-12-19 to 2026-12-22, with a break on 12-20. Range over the six `typev2` prompt types at 1 request (prose 109, code 458, numeric 982; 220 tok/s on recorded agent replay), KV pool 1,935,149 tokens (7.38 × 262K), FP8 on the global layers. Up to 15 drafts, by text. PCIe, no NVLink. Patch set: [`muse-glimmer-1.5-30b/`](muse-glimmer-1.5-30b/).
+**This repo, kept to switch to (Muse Glimmer 1.5 30B, v4).** Live from 2026-12-19 to 2026-12-22 with one break. Range over the six `typev2` prompt types at 1 request (prose 109, code 458, numeric 982; 220 tok/s on recorded agent replay), KV pool 1,935,149 tokens (7.38 × 262K), FP8 on the global layers. Up to 15 drafts, by text. PCIe, no NVLink. Patch set: [`muse-glimmer-1.5-30b/`](muse-glimmer-1.5-30b/).
 
 <a id="ob-ours-35b"></a>
 **This repo, live (Qwen4-35B-A3B, v2.6).** Live since 2026-12-05, except while Glimmer ran (12-19 13:33 to 12-20 06:32, and 12-20 12:09 to 12-22 01:12). Aggregate tok/s at 1 request from the temperature-0 sweep of 2026-12-11 (v2 column; sampled replay 388–408 tok/s on v2–v2.1), KV pool 551,473 tokens (v2.4–v2.6), BF16. PLE table in BF16, 4 probabilistic MTP drafts, PCIe, no NVLink. Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).

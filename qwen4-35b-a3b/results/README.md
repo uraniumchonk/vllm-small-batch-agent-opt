@@ -11,7 +11,7 @@ Conventions on this page:
 - **Aggregate tok/s at 1/2/4/8:** sweep over the six bench prompts of the third-party repo named below (512 generated tokens each, temperature 0, thinking off). Level `n` runs `ceil(6/n)` rounds covering all six prompts. One run per level unless stated.
 - **Step at 1 request:** `1000 × (1 + accepted draft tokens per step) / per-stream decode tok/s`, from the 1-request level of the sweep (decode only; time to first token excluded).
 - **Repeat spread:** same-config repeats in one window differ by up to about ±5% per level; smaller differences are not treated as separated.
-- **Rig & unpublished code:** all runs are on one machine, one pair of RTX 3090 on PCIe (no NVLink), vLLM PR #71659 tree. Measured trees also held E059 (published 2026-12-06 as patch 27) and unpublished E079 research code (direction files with multiple candidate sets, activation capture, norm-preserving and rank-k rows); neither was switched on in the runs up to 2026-12-12. The runs of 2026-12-22 had the direction file of E059 loaded, as production has, and no request used it.
+- **Rig & unpublished code:** all runs are on one machine, one pair of RTX 3090 on PCIe (no NVLink), vLLM PR #71659 tree. Measured trees also held E059 (published 2026-12-06 as patch 27) and unpublished E079 research code (direction files with multiple candidate sets, activation capture, norm-preserving and rank-k rows); neither was on before 2026-12-22. That day E059's direction file was loaded, as in production, and no request used it.
 
 ---
 
@@ -491,7 +491,7 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 - **E106f**: engine at 512 MiB, utilization 0.92: failing case 10/10; E106f card *Outcome: Adopted (v2.2): the budget is halved instead*
 - **E106g**: engine: 0 exits, 4 preemptions per session; CPU: 0 guard errors; E106g card *Question: Resumed requests ended the engine on E083's inblock guard (4 exits in production, 12-12); Outcome: Adopted (v2.2): such a chunk takes one token, off the grid*
 - **E106h**: engine: 92-block prompt 210 → 118 blocks held; CPU: 100 PASS, 0 FAIL; E106h card *Question: With B4, a computed prompt held about twice its prompt's KV blocks (side blocks LMCache never stores); Outcome: Adopted (v2.3): side blocks only where LMCache stores, returned when stored*
-- **E115h**: a full prompt step 419 → 389&nbsp;ms; a step of 1,400 tokens 163 → 181&nbsp;ms *(medians of 18 and 6 steps, 2026-12-22)*
+- **E115h**: a full prompt step 419 → 389&nbsp;ms; a step of 1,400 tokens 163 → 181&nbsp;ms *(medians of 18 and 6 steps)*
 - **E115k**: 8 of 8 places taken: 10.1 → 0.37&nbsp;s *(small test engine)*
 - **E117**: 59 of 59 late objects held another prompt's state → 0 *(small test engine, from our records; [field notes](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md#11f-qwen4-35b-a3b-v24-to-v26-agents-beside-batch-work-2026-12-22-to-2026-12-23))*
 - **E119**: first token beside seven batch conversations 665 → 359&nbsp;ms; batch work 465 → 444 tok/s
