@@ -6,7 +6,7 @@ vLLM and LMCache patches for **Qwen4-35B-A3B** (MoE with Gated DeltaNet, QSA spa
 
 | Version | Live since | What it brought |
 |---|---|---|
-| **v2.6** | 12&#8209;23&nbsp;07:02 | an agent's conversation stays on the cards for 15 s; repairs |
+| **v2.6** | 12&#8209;23&nbsp;07:02 | an agent's conversation stays on the cards for 15 s, longest in memory; repairs |
 | v2.5 | 12&#8209;22&nbsp;17:55 | batch work steps aside; the disk cache keeps the agents' conversations |
 | v2.4 | 12&#8209;22&nbsp;14:49 | the next turn of a chat starts sooner |
 
