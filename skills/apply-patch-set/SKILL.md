@@ -153,15 +153,26 @@ Qwen4-35B-A3B v2.4 to v2.6 (vLLM patches 50–65, LMCache patches 10–20; in ou
 start:
 - **Flags that changed since v2.3:** `--scheduling-policy priority`, a third draft at 3 and 4 requests
   (`[[1,2,4],[3,4,3],[5,512,2]]`), prefill graphs up to 1,088 tokens. LMCache server: `--kv-event-log-size 0`.
+- **`--scheduling-policy priority` only together with `VLLM_MEOW_ROOM=1`.** Alone it can give wrong
+  answers on this base (upstream #73405, not in the series;
+  [E115k](../../qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#e115k-a-request-gets-the-room-of-one-with-a-lower-priority)).
 - **The front has to send two fields.** `VLLM_MEOW_ASIDE`, `VLLM_MEOW_ROOM` and `VLLM_MEOW_CARD_TIER` go by the
   request's `priority` (0 for an agent somebody waits for, 1 for batch work), and
   `LMCACHE_MEOW_TIER` by `kv_transfer_params: {"lmcache.meow_tier": 0}` on the agent's requests. Our
   scheduler writes them and is not in this repo. Ask your human which program can do it in their
-  setup, and let that program drop the same fields from callers
-  ([details](../../qwen4-35b-a3b/README.md#what-a-request-has-to-say)). Without the fields
-  no request steps aside, and the cache treats all conversations as batch work.
-- **Reserves belong to your disk and memory.** 150 GB of a 1,000 GiB disk store and 8 of 24 GB of memory
-  are ours.
+  setup, and let that program drop the same fields and the header `X-Vllm-Priority` from callers: the
+  header wins over the field ([details](../../qwen4-35b-a3b/README.md#what-a-request-has-to-say)). On
+  `/v1/messages` only the header works; on `/v1/responses` give batch work 2, because vLLM lowers it by
+  one after a built-in tool call. Without the fields no request steps aside, and the cache treats all
+  conversations as batch work.
+- **The two cache tiers need LRU.** `LMCACHE_MEOW_TIER` acts only when the disk adapter's JSON has
+  `"eviction": {"eviction_policy": "LRU"}`, and `LMCACHE_MEOW_TIER_L1_GB` only with `--eviction-policy LRU`
+  ([whole command](../../qwen4-35b-a3b/lmcache/v0.5.6/README.md)). Otherwise they do nothing and no line
+  says so: look for their start lines (section 4).
+- **`VLLM_MEOW_TURN=1` means every part**, `hostmemo` (E115d) with it since patch 53. That part runs a
+  template given with `--chat-template` outside jinja2's sandbox.
+- **Reserves belong to your disk and memory.** 150 GB of a 1,000 GiB disk store and 8 GB of 24 GiB of
+  memory are ours. Keep the second well below `--eviction-trigger-watermark`.
 - **`--allowed-local-media-path` only if you use it.** While its folder is missing, the engine refuses
   every request with a picture. Make the folder before the engine starts.
 - **Check that it works:** fill all eight places with requests of priority 1 and long answers, then
@@ -212,6 +223,8 @@ whatever the step time says.
 | LMCache build | server start log lists kernel groups GDN `hs=560` ×3, attention `kv=2 hs=512`, drafter `nh=4 hs=256` | an `undefined symbol` import error of `lmcache.cuda_ops`: rebuild from the sdist |
 | PCIe IPC | `Using ['FLASHINFER_PCIE_IPC', 'CUSTOM', 'PYNCCL'] all-reduce backends` | only `CUSTOM, PYNCCL`: the variable is not in the engine's environment |
 | E105h, E105k, E105n, E105i (35B v2) | per rank `E105 exact head on:`, `E105 IPC all-gather on:` then `E105 IPC all-gather check: 16 eager calls, 0 differ`, `E105 AR+combine on (VLLM_MEOW_AR_COMBINE=1`; once `E105 MTP fc_embedding / fc_hidden replicated` | `E105 exact head off:` or `E105 IPC all-gather off:` name the reason; a nonzero spin-out count in an AR+combine check line |
+| E115d, E115j, E115k, E119 (35B v2.4 to v2.6) | `hostmemo: request bodies are parsed by msgspec`; `E115j batch work (priority above 0) stands aside: 0.1 of the time`; `E115k a request gets the room of one with a lower priority`; `E119 card tier: what priority 0 used is kept for 15 s` | no such line: the switch did not reach the engine. E115a has no line; E115e and E115g write theirs when requests come (cards) |
+| E116, E118 (LMCache server) | `E116 LMCACHE_MEOW_TIER=1: L2 evicts by class`; `E118 LMCACHE_MEOW_TIER_L1_GB=8: L1 evicts by class` | no such line: the switch is not in the server's environment, or the policy is not LRU |
 | E059 | per rank: `E059 residual-direction removal on:` (27B) or `E059 direction removal on:` (35B), then `E059 runner: per-request alpha buffer on` | no such lines with the variable set: it did not reach the workers. Then check the modes: the plain model name must refuse with a client-sent flag, the second name must not, and the first request of the other mode must report 0 cached tokens |
 
 Muse Glimmer 1.5 (2026-12-20):

@@ -113,16 +113,17 @@ engine-exit fixes: keep E106g whenever you keep E083's `inblock`; E106f is a fal
 (2026-12-13) follows the connector's checkpoint rule: set `VLLM_MEOW_KV_B4_K` to your
 `LMCACHE_MEOW_CKPT_K`, or leave both its switches unset.
 
-The v2.4 to v2.6 patches (2026-12-22, 2026-12-23) change the scheduler, the host side and the cache, not
-the kernels, so they are the first of the 35B's set to look at for another model that serves agents
-beside batch work. Tested on this model only.
+The v2.4 to v2.6 patches (2026-12-22, 2026-12-23) change the scheduler, the host side and the cache. The
+only new kernels are a copy of the recurrent state (E115g) and the exchange of E115h, which is off. So
+they are the first of the 35B's set to look at for another model that serves agents beside batch work.
+Tested on this model only.
 
 | Patch | Condition on your setup | Re-derive |
 |---|---|---|
 | E115j batch work steps aside | callers of two kinds, and a front that sends `priority` | the share of the time (0.1): it is what batch work keeps while somebody waits |
 | E115k gives up its place | `--scheduling-policy priority`, and a cache to go on from | nothing; what the caches have lost meanwhile is computed again |
 | E119 card tier | the same, with E115k on | the seconds: from the pauses of your agents between two turns (75% of ours are under 15 s). Measure the cost on your real KV pool |
-| E116, E118 classes in LMCache | multiprocess LMCache with a disk store, and a front that sends the tag | the reserves: replay a week of your own requests; ours stopped improving at 125 GB |
+| E116, E118 classes in LMCache | multiprocess LMCache with a disk store (`nixl_store_dynamic`, LRU eviction), and a front that sends the tag | the reserves: replay a week of your own requests; ours stopped improving at 125 GB |
 | E115d host work, E115g state at the answer's end | long chats with small turns | nothing; E115g is for models with a recurrent state |
 | E115a late choice | long steps beside short turns | the milliseconds: the next step has to be ready before the running one ends |
 

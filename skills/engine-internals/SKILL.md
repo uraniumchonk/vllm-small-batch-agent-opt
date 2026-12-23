@@ -107,7 +107,7 @@ are about to touch, then the layers directly above and below it.
    the connector stores and returns them when stored (a 92-block prompt: 210 → 118 blocks). Since
    2026-12-14 we run `LMCACHE_MEOW_CKPT_K=16`. 2026-12-22 (v2.5): every request of a step waits for the
    whole step, and with more requests fewer tokens are drafted for each, so batch work beside an agent
-   halves its speed; E115j leaves batch work out of most steps while a request with priority 0 can run,
+   can halve its speed; E115j leaves batch work out of most steps while a request with priority 0 can run,
    and E115k takes the place or the blocks of the newest lower-priority one. 2026-12-23 (v2.6): a free block
    keeps its content until it is handed out, so between two turns batch work takes an agent's blocks;
    E119 hands them out last for 15 s and admits batch work only beside them, at most half of the pool.
