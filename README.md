@@ -48,16 +48,15 @@ Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tab
 
 *Synthetic load: one agent with 127K to 159K tokens of context, 22 turns, one run per version, 2026-12-22.*
 
-|  | v2.5 | v2.6 |
-|---|---:|---:|
-| Agent's first token, median | 940&nbsp;ms | **359&nbsp;ms** |
-| Agent's first token, 9 in 10 under | 1,175&nbsp;ms | **625&nbsp;ms** |
-| Agent's first token, worst | 1,524&nbsp;ms | **1,122&nbsp;ms** |
-| Batch work, all seven | **466 tok/s** | 444 tok/s |
-| Batch first token, median | **1.4&nbsp;s** | 2.3&nbsp;s |
+|  | v2.5 | v2.6, card tier off | v2.6 |
+|---|---:|---:|---:|
+| Agent's first token, median | 940&nbsp;ms | 665&nbsp;ms | **359&nbsp;ms** |
+| Agent's first token, 9 in 10 under | 1,175&nbsp;ms | 757&nbsp;ms | **625&nbsp;ms** |
+| Agent's first token, worst | 1,524&nbsp;ms | **940&nbsp;ms** | 1,122&nbsp;ms |
+| Batch work, all seven | **466 tok/s** | 465 tok/s | 444 tok/s |
+| Batch first token, median | **1.4&nbsp;s** | **1.4&nbsp;s** | 2.3&nbsp;s |
 
 - **What it costs:** batch work writes 5% less than on v2.5 while an agent is busy, and it nearly stops while the agent writes. In a test of v2.5 three batch answers fell from 757 to 27 tok/s together for that time; the agent's own answer rose from 230 to 392.
-- **Not better everywhere:** the worst of the 22 turns took 1,122 ms with the card tier and 940 ms without it.
 - **What it needs:** requests that say who they are, with `priority` and a tag for the cache ([how to send them](qwen4-35b-a3b/README.md#what-a-request-has-to-say)). Without them no request steps aside.
 - **v2.4 against v2.3:** the first token of 24 real turns went from 403 to **201 ms** in the median, and all 24 were faster ([tables](https://github.com/uraniumchonk/vllm-small-batch-agent-notes#an-agent-beside-batch-work)).
 
