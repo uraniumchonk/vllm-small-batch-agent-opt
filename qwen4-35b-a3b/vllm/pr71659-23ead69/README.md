@@ -1735,9 +1735,10 @@ batch work. A request without the field counts as 0. The engine needs `--schedul
     Their new blocks already had names in the prefix cache and would never have been computed.
   - No switch: with the priority policy a request whose cache load failed gives its reservation back.
     Another one in the queue waited for it for ever.
-- Measured, first text of a request with priority 0 (2026-12-22, small test engine, one run):
+- Measured, first text of a request with priority 0 (2026-12-22, small test engine with the switch on,
+  one run). In the first column the batch work had priority 0, too, so nobody gave way:
 
-| What batch work holds | Off, ms | On, ms |
+| What batch work holds | Batch with priority 0, ms | Batch with priority 1, ms |
 |---|---:|---:|
 | all 8 places | 10,144 | 366 |
 | all KV blocks | 18,096 | 395 |
