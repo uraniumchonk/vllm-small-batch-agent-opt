@@ -1748,8 +1748,9 @@ batch work. A request without the field counts as 0. The engine needs `--schedul
 - **Without this switch the priority policy can give wrong answers on this tree, as in stock vLLM of
   this base.** A request that is taken out of the step leaves blocks in the prefix cache that nobody
   computed, and the next prompt with the same beginning reads them. Upstream repaired it in #73405,
-  which is not in this series: three of its test cases fail on this tree with the switch unset
-  (2026-12-23, CPU). With the switch no request is taken out of a step.
+  which is not in this series. Tried with this tree's scheduler (2026-12-23, CPU, switch unset): the next
+  prompt was offered 112 tokens from the cache where 96 had been computed, and three of upstream's test
+  cases fail. With the switch no request is taken out of a step.
 - Use it with E120c. Preemptions become ordinary with this switch, and without E120c a preemption can
   spoil what LMCache is storing.
 - Cost: the preempted request loads or computes its KV again.
