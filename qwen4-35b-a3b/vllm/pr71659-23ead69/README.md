@@ -1502,7 +1502,8 @@ entry 2026-12-23.
 - `VLLM_MEOW_LATE_MS=20` and `hostmemo` were on in all four settings, and a step had 4,357 tokens. A
   second round of the short turns gave 2,182, 153, 154 and 164 ms.
 - Why it is off: the long prompt's own first text comes 19 to 22% later. We had asked for 50
-  tokens/s at 15% at most, and no setting gave both.
+  tokens/s at 15% at most, and no setting gave both. With 4,352 : 12 the first token's log-probability
+  also moved more than between two runs with it off (median 0.033 against 0.009, 5 prompts).
 - Do not use it together with E115j: both decide how many prompt tokens a step has.
 - At the next upstream version: `schedule()` in `scheduler.py`, the loop over running requests and the
   admission of waiting ones.
@@ -1517,6 +1518,8 @@ entry 2026-12-23.
   the last positions of a long draft are hardly ever accepted, and checking them costs time.
 - Change: each request keeps a running mean of how many of its first three drafts were accepted.
   When the mean over a step's requests is below `FIT_MIN`, the count of `DRAFT_SHORT` is used.
+- Only steps that check three drafts or more change the mean. With a short count of 2 or less it stands
+  still, and the request keeps the short count.
 - Measured: not for this model. It was written for Glimmer's long drafts; this model drafts 2 to 4.
 - The Glimmer folder has a later form of this switch with one limit per number of requests. The two
   patches do not mix.
@@ -1541,7 +1544,8 @@ entry 2026-12-23.
     (`VLLM_MEOW_TURN_TOKMEMO_MIN`, now 1) belongs to `tokmemo` and changes with the patch even
     without `hostmemo`.
   - A picture or a video that was decoded before with the same settings is decoded again only when
-    somebody asks for its pixels. A 20 s clip in 720p took 2.0 to 2.3 s on every turn.
+    somebody asks for its pixels. A 20 s clip in 720p took 2.0 to 2.3 s on every turn. Pictures only
+    with vLLM's default decoder (`image_backend` `pil`).
   - Request bodies are parsed by msgspec, and by `json.loads` when msgspec refuses them.
 - **Use it only with a chat template you trust.** The one given with `--chat-template` runs outside
   jinja2's sandbox. A template that a request brings along stays inside.
@@ -1551,7 +1555,8 @@ entry 2026-12-23.
 - Checked on the CPU: 420,642 request bodies read by msgspec equal `json.loads`; 86,430 prompts and
   404 picture and video cases gave the same hashes and ids with and without the memo.
 - Cost: memory of the server process, bounded: 256 MiB of token ids (`VLLM_MEOW_TURN_TOKMEMO_MB`), 64
-  prompts of hashes, 16,384 known pictures (about 7 MB).
+  prompts of hashes, 16,384 known pictures (about 7 MB). With `lmcgate` on, LMCache's statistics of how
+  long vLLM keeps a block get no more data.
 - Signs it is off or broken: at start `hostmemo: request bodies are parsed by msgspec` and `hostmemo: a
   chat's segments are encoded into one array; message parts shared`. `hostmemo: the server's chat
   template runs outside the sandbox` comes only with `--chat-template`, which our command does not
@@ -1574,7 +1579,8 @@ entry 2026-12-23.
 - Cost: when an earlier run of the engine did store them, at most n chunks are computed again.
 - Measured: with E115d (its card).
 - Signs it is off or broken: the line `E083 lmcgate: gated N (M with a new end), looked up ...`; M
-  stays 0 while a chat goes on.
+  stays 0 while a chat goes on. It is written at the 1st, 10th and 100th gated request and at every
+  500th.
 - At the next upstream version: as E083's `lmcgate`.
 - Upstream status: not proposed; it wraps the connector for our cache.
 - Written by: Claude.
@@ -1613,9 +1619,12 @@ entry 2026-12-23.
   a block, the state was equal bit for bit to the one that vLLM saves there (two test sessions).
 - Cost: one block per recurrent group (4) for each running request, for some steps two. No state is
   kept when less than an eighth of the pool is free (E119 lowers this for agents).
-- Limits: not kept for streaming input. Only on the cards: LMCache still stores whole chunks.
+- Limits: not kept for streaming input. Only on the cards: LMCache still stores whole chunks. The
+  switch does nothing, without a word in the log, when the engine publishes KV events
+  (`--kv-events-config`).
 - Signs it is off or broken: once a minute `E115 answer states cached=N, not kept for want of free
-  blocks=M`. The usage field of the next turn: cached tokens end near the end of the last answer.
+  blocks=M`. The usage field of the next turn (it needs `--enable-prompt-tokens-details`): cached
+  tokens end near the end of the last answer.
 - At the next upstream version: `MambaManager`'s own state for decode (`keep_decode_resume_state`)
   is replaced by this one; check whether it moved.
 - Upstream status: not proposed.
@@ -1643,7 +1652,14 @@ entry 2026-12-23.
 
 v2.5 ran from 2026-12-22 17:55 to 2026-12-23 07:02. It is about agents and batch work on one engine.
 A request says which it is with vLLM's own field `priority`: 0 goes first, everything above 0 is
-batch work. The engine needs `--scheduling-policy priority`.
+batch work. A request without the field counts as 0. The engine needs `--scheduling-policy priority`.
+
+- **The header `X-Vllm-Priority` wins over the field.** A front that sets `priority` has to drop a
+  caller's own header, or that caller goes before everybody.
+- `/v1/messages` has no `priority` in its body and ignores one without an error. Send the header there.
+- `/v1/responses` lowers the priority by one after a built-in tool call, so 1 becomes 0. Give batch work
+  2 or more there.
+- Set `--scheduling-policy priority` only together with `VLLM_MEOW_ROOM=1` ([E115k](#e115k-a-request-gets-the-room-of-one-with-a-lower-priority)).
 
 ### E115i A request with bad parameters fails alone
 - Switch: none.
@@ -1695,7 +1711,9 @@ batch work. The engine needs `--scheduling-policy priority`.
 - Cost: batch work nearly stands still while an agent writes. With no agent there it loses nothing.
 - Not measured: the last repair of this rule (in production since v2.6): a second agent that waits
   only for the tokens of a step is not held up by batch work. Unit tests only.
-- Leave `VLLM_MEOW_MIX_CHUNK` (E115b) unset with it.
+- Leave `VLLM_MEOW_MIX_CHUNK` (E115b) and vLLM's `--disable-chunked-mm-input` unset with it. A batch
+  prompt gets one block a step, and with the second a picture of more tokens waits until no agent is
+  there.
 - Signs it is off or broken: at start `E115j batch work (priority above 0) stands aside: 0.1 of the
   time`. When clients send no `priority`, nothing happens.
 - At the next upstream version: the calls of `aside` in `schedule()`.
@@ -1725,9 +1743,20 @@ batch work. The engine needs `--scheduling-policy priority`.
 
 - On 2× RTX 3090 with all 8 places held by batch answers: 102 ms (v2.5) and 88 ms (v2.6), one reading
   each at the start of the version.
+- **Without this switch the priority policy can give wrong answers on this tree, as in stock vLLM of
+  this base.** A request that is taken out of the step leaves blocks in the prefix cache that nobody
+  computed, and the next prompt with the same beginning reads them. Upstream repaired it in #73405,
+  which is not in this series: three of its test cases fail on this tree with the switch unset
+  (2026-12-23, CPU). With the switch no request is taken out of a step.
 - Use it with E120c. Preemptions become ordinary with this switch, and without E120c a preemption can
   spoil what LMCache is storing.
 - Cost: the preempted request loads or computes its KV again.
+- Limits:
+  - Nothing bounds how often one batch request gives its room. One that does not fit beside the agents
+    gets on only between their turns, and it stands still while they fill the pool without a gap.
+  - Room for pictures (the encoder cache) is not given up.
+  - Batch work that has loaded its KV but does not run yet has to start before it can give it up: up to
+    a second.
 - Signs it is off or broken: `E115k <id> (priority p, n tokens) gives its room to <id> ...`, one line
   each time. The same id more than about five times means trouble. `vllm:num_preemptions_total` does
   not count these when the one that asked was waiting.
@@ -1775,6 +1804,8 @@ repairs of which three come from upstream.
 - Cost: about 5% of the batch work's speed here. It grows when the agents hold a large part of the
   pool: on the small test engine, where one agent held 40 to 50% of it, batch work lost about half.
 - Limits: two agents that together want more than half of the pool lose the older turn.
+- `vllm:kv_cache_usage_perc` counts the kept blocks as free, so batch work can wait although the pool
+  looks half empty.
 - Signs it is off or broken: at start `E119 card tier: what priority 0 used is kept for 15 s, N blocks
   at most; batch work is let in only beside it`. When something happened, once a minute `E119 card
   tier: ... requests that waited for them: N, the longest S s; blocks taken while they were kept: M`.
