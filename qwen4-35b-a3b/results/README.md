@@ -72,7 +72,7 @@ While a batch prompt of 60,000 tokens is read:
 
 |  | Off, run 1 | Off, run 2 | On, run 1 | On, run 2 |
 |---|---:|---:|---:|---:|
-| Agent's first token | 5.00&nbsp;s | 4.93&nbsp;s | **0.59&nbsp;s** | **0.59&nbsp;s** |
+| Agent's first token | 5.00&nbsp;s | 4.93&nbsp;s | **0.58&nbsp;s** | **0.59&nbsp;s** |
 | Batch prompt read after | **6.3&nbsp;s** | **6.2&nbsp;s** | 8.1&nbsp;s | 8.3&nbsp;s |
 | Longest pause in the agent's answer | **34&nbsp;ms** | **38&nbsp;ms** | 190&nbsp;ms | 207&nbsp;ms |
 
