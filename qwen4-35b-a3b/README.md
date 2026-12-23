@@ -181,6 +181,7 @@ Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 --engram-config.disk_offload true \
 --prefix-match-unit 64 \
 --prefix-cache-retention-interval 4352 \
+--enable-prompt-tokens-details \
 --speculative-config '{"method":"mtp","num_speculative_tokens":4,"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"nvfp4","num_speculative_tokens_per_batch_size":[[1,2,4],[3,4,3],[5,512,2]],"draft_sample_method":"probabilistic","rejection_sample_method":"block"}' \
 --compilation-config '{"prefill_cudagraph_capture_token_sizes":[1,4,16,32,64,128,256,512,640,768,896,1088]}' \
 --allowed-media-domains none.invalid \
@@ -191,6 +192,7 @@ Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 ```
 
 - **The command is v2.6's.** Against v2.3 it adds the third draft at 3 and 4 requests, prefill graphs up to 1,088 tokens (until v2.3 `[1,2,3,4,6,8,12,16,24,32,40,48,64,128,256,512]`), the priority policy and the two media flags.
+- **Priority policy:** set `--scheduling-policy priority` only together with `VLLM_MEOW_ROOM=1`. Alone it can leave blocks in the prefix cache that nobody computed ([E115k card](vllm/pr71659-23ead69/README.md#e115k-a-request-gets-the-room-of-one-with-a-lower-priority)).
 - **Media flags:** the first refuses pictures by web address. The second lets a request name a picture that already lies in that folder ([field notes](https://github.com/uraniumchonk/vllm-small-batch-agent-notes/blob/main/FIELD_NOTES.md#pictures-and-videos-send-them-once)). Leave it out when you do not use it: while the folder is missing, every request with a picture is refused.
 - **Speculative config history:** v2 to v2.3 ran 4 drafts at 1–2 requests and 2 from 3 up (`[[1,2,4],[3,512,2]]`), with probabilistic drafts and block verification (E105g) as now. v1 (2026-12-07 to 12-11) ran `num_speculative_tokens: 3`, schedule `[[1,2,3],[3,512,2]]`, `use_local_argmax_reduction: true`; the 2026-12-05 stack ran `num_speculative_tokens: 2` with local argmax.
 
@@ -200,9 +202,13 @@ Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 --chunk-size 1088 \
 --separate-object-groups \
 --l1-size-gb 24 \
+--eviction-policy LRU \
 --l2-store-policy default \
+--l2-adapter '{"type": "nixl_store_dynamic", "backend": "POSIX", "backend_params": {"file_path": "<folder on an NVMe disk>", "use_direct_io": "true", "max_capacity_gb": "1000"}, "eviction": {"eviction_policy": "LRU", "trigger_watermark": 0.8, "eviction_ratio": 0.15}}' \
 --kv-event-log-size 0            # v2.6: no event log for subscribers, up to 3.1 GB
 ```
+
+Without `--eviction-policy` the server does not start. Without the adapter's `eviction` part the disk is never cleaned up, and `LMCACHE_MEOW_TIER=1` has nothing to act on. The whole command is on the [LMCache page](lmcache/v0.5.6/README.md).
 
 ### Production environment switches
 
@@ -276,7 +282,7 @@ VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128
 # E106g runs because VLLM_MEOW_TURN above contains inblock
 
 # v2.4 (2026-12-22 14:49)
-VLLM_MEOW_LATE_MS=20                            # E115a: choose the next step 20 ms before a long one ends
+VLLM_MEOW_LATE_MS=20                            # E115a: choose the next step 20 ms (8% of the step, if that is more) before a long one ends
 VLLM_MEOW_LMCGATE_AHEAD=4                       # E115e
 VLLM_MEOW_KV_ANSWER=1                           # E115g
 
@@ -321,7 +327,8 @@ Batch work:
 - **No field means 0.** When nobody sends a priority, nothing steps aside.
 - **How much is kept on the cards:** at most half of the KV pool, for 15 s after an answer. A batch request waits for these blocks 120 s at most.
 - **The tag** tells LMCache whose conversation it is (E116, E118). It has to be the number 0. Without a tag a conversation counts as batch work in the cache.
-- **Do not pass on what callers write.** Set both fields in one place and drop a caller's own `kv_transfer_params`; otherwise everybody can go first.
+- **Do not pass on what callers write.** Set both fields in one place and drop a caller's own `kv_transfer_params` and the header `X-Vllm-Priority`, which wins over the field; otherwise everybody can go first.
+- **Other endpoints:** `/v1/messages` has no `priority` in its body; send the header there. `/v1/responses` lowers the priority by one after a built-in tool call, so give batch work 2 or more.
 - **Reserve:** `LMCACHE_MEOW_TIER_RESERVE_GB` has to fit well inside the size of your disk store. Ours is 1,000 GiB and starts to clean up at 80%. In a replay of a week of our requests more than 125 GB saved no further turn.
 
 > **Production tree notes:**
