@@ -72,8 +72,15 @@ lmcache server --chunk-size 1088 --separate-object-groups --supported-transfer-m
   first the server does not start. Without the second the disk is never cleaned up, and once it is full
   it takes nothing more. E116 and E118 take the place of these two LRU lists.
 - The disk store holds 1,000 GiB since 2026-12-16 (600 before).
-- The vLLM side uses `LMCacheMPConnector` with `kv_load_failure_policy: recompute` (an upstream vLLM
-  option; the default `fail` ends the request with an internal error when a retrieve fails).
+
+The flag of the vLLM process:
+
+```bash
+--kv-transfer-config '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"lmcache.mp.host":"tcp://127.0.0.1","lmcache.mp.port":<server port>}}'
+```
+
+`kv_load_failure_policy: recompute` is an upstream vLLM option; the default `fail` ends the request with
+an internal error when a retrieve fails.
 
 L1 is 24 GiB since 2026-12-12 (48 before): a full KV pool of the vLLM side (561,182 tokens) is
 12.5 GiB of cached attention objects, so 24 GiB holds it with room; a key read back from the NVMe

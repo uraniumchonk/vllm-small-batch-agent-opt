@@ -1453,8 +1453,9 @@ to 13:33, v2.4 at 14:50 to 14:53, one run each):
 - Writing speed did not change beyond the spread between runs of one build.
 - v2.4 also captured larger prompt graphs and drafts 3 tokens at 3 and 4 requests (serving flags, not
   patches). The KV pool is 551,473 tokens at its start, 561,182 with v2.3.
-- The parts were not measured apart on the two cards. What a card says about one part comes from the
-  setup it names. **Small test engine** means four layers of this model on one RTX 3090.
+- The parts were not measured apart on the two GPUs. What a patch's card says about one part comes from
+  the setup it names. **Small test engine** means four layers of this model on one RTX 3090. **First
+  text** is the time from sending a request to the first piece of its answer (TTFT).
 
 Tests for all of patches 50 to 65: [How the series was made and checked](#how-the-series-was-made-and-checked-2026-12-05),
 entry 2026-12-23.
@@ -1693,9 +1694,9 @@ batch work. A request without the field counts as 0. The engine needs `--schedul
 - Problem: all requests of a step wait for the whole step. Beside six batch answers an agent's answer
   was written at less than half the speed it has alone, and beside a long batch prompt it started 5 s late.
 - Change: while a request with priority 0 can run, batch work is in a step only for the given share
-  of the time, and not in the first second. Batch prompts are read one block a step. Batch work goes
-  on when somebody who goes first has waited to start for more than a second: it may hold what that
-  one needs.
+  of the time, and not in the first second. Batch prompts are read one block (1,088 tokens) a step.
+  Batch work goes on when somebody who goes first has waited to start for more than a second: it may
+  hold what that one needs.
 - Measured on 2× RTX 3090, 2026-12-22 16:14 to 16:17, one engine (a build of v2.5 without E115k),
   off / on / on / off. The agent's answer beside n batch answers, tokens/s (mean of the two runs):
 
