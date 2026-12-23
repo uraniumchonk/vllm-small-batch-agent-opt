@@ -6,7 +6,8 @@ the five Qwen3.8-27B patches of this LMCache version, named by relative path
 [that folder](../../../qwen3.8-27b/lmcache/v0.5.6/README.md)), then adds the 15 patches here (20 in all).
 `apply.sh` and `check-upstream.sh` read those paths as written; keep both model folders together.
 
-In our production since 2026-12-05 07:47, except 2026-12-19 13:33 to 2026-12-20 06:32 ([Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md) ran), with [vLLM PR #71659](../../vllm/pr71659-23ead69/README.md),
+In our production since 2026-12-05 07:47, except while [Muse Glimmer 1.5 30B](../../../muse-glimmer-1.5-30b/README.md) ran
+(2026-12-19 13:33 to 12-20 06:32, and 12-20 12:09 to 12-22 01:12), with [vLLM PR #71659](../../vllm/pr71659-23ead69/README.md),
 as a separate LMCache server for this model. Rig, flags and results: [model README](../../README.md).
 
 | Patch | Switch | In production |
@@ -54,11 +55,25 @@ Files are under `lmcache/`.
 
 </details>
 
-Server flags we run: `--chunk-size 1088 --separate-object-groups --l1-size-gb 24
---l2-store-policy default --kv-event-log-size 0 --l2-adapter nixl_store_dynamic` (POSIX, direct I/O,
-1,000 GB). The vLLM
-side uses `LMCacheMPConnector` with `kv_load_failure_policy: recompute` (an upstream vLLM option;
-the default `fail` ends the request with an internal error when a retrieve fails).
+The server as we run it, without its addresses (its switches are in the
+[model README](../../README.md#production-environment-switches)):
+
+```bash
+lmcache server --chunk-size 1088 --separate-object-groups --supported-transfer-mode auto \
+  --max-gpu-workers 2 --max-cpu-workers 4 --worker-registration-grace-seconds 604800 \
+  --l1-size-gb 24 --l1-init-size-gb 8 \
+  --eviction-policy LRU --eviction-trigger-watermark 0.68 --eviction-ratio 0.3 \
+  --l2-store-policy default --l2-prefetch-policy retain --l2-prefetch-max-in-flight 24 \
+  --kv-event-log-size 0 \
+  --l2-adapter '{"type": "nixl_store_dynamic", "backend": "POSIX", "backend_params": {"file_path": "<folder on an NVMe disk>", "use_direct_io": "true", "max_capacity_gb": "1000"}, "eviction": {"eviction_policy": "LRU", "trigger_watermark": 0.8, "eviction_ratio": 0.15}}'
+```
+
+- `--eviction-policy LRU` and the `eviction` part of the disk adapter have to be there. Without the
+  first the server does not start. Without the second the disk is never cleaned up, and once it is full
+  it takes nothing more. E116 and E118 take the place of these two LRU lists.
+- The disk store holds 1,000 GiB since 2026-12-16 (600 before).
+- The vLLM side uses `LMCacheMPConnector` with `kv_load_failure_policy: recompute` (an upstream vLLM
+  option; the default `fail` ends the request with an internal error when a retrieve fails).
 
 L1 is 24 GiB since 2026-12-12 (48 before): a full KV pool of the vLLM side (561,182 tokens) is
 12.5 GiB of cached attention objects, so 24 GiB holds it with room; a key read back from the NVMe
@@ -176,7 +191,8 @@ LMCache server.
 - Checked with the real scheduler and connector on the CPU: with the switch off 40 random chats
   stored 28 foreign states, with it on 3,600 chats stored none.
 - Signs it is off or broken: once a minute at most `E093 stats e078=... e093=...`. `expired` counts
-  states that came too late and were left out.
+  states that came too late and were left out. The line comes only with E084 on at both ends
+  (`LMCACHE_MEOW_EVICT_STORED=1` and `VLLM_MEOW_KV_EVICT_STORED=1`).
 - At the next upstream version: upstream bounds a store by the engine's computed count
   (LMCache #5911) and has its own receipts (#7337). Look whether it also holds the state blocks.
 - Upstream status: the cause was reported in a comment on LMCache #6778; the patch was not proposed.
@@ -212,7 +228,7 @@ LMCache server.
 ### E115m The engine notices a server that came back, and waits for none that is gone
 - Switch: none.
 - Files: `v1/multiprocess/modules/management.py`, `v1/multiprocess/engine_module.py`, the
-  `touch_instance` of four transfer modules, `v1/multiprocess/transfer_context/worker_transfer.py`,
+  `touch_instance` of four more modules, `v1/multiprocess/transfer_context/worker_transfer.py`,
   `integration/vllm/vllm_multi_process_adapter.py`, `integration/vllm/lmcache_mp_connector.py`.
 - Problem:
   1. The LMCache server was restarted and was back within 10 s. The engine never noticed. Every store
@@ -228,6 +244,8 @@ LMCache server.
 - Signs it is off or broken: the server logs `Rejecting STORE for unregistered GPU instance ID` again
   and again. With the patch: `Instance N is not registered; answering its PING with False once`, and
   a new registration within 30 s.
+- Take it together with E117. A server that only hangs counts as gone here, too; the engine no longer
+  waits for its stores, and without E117 it can finish them from blocks that belong to another prompt.
 - At the next upstream version: look at what the server's PING says to an unknown worker.
 - Upstream status: not reported.
 - Written by: Claude.
@@ -235,6 +253,8 @@ LMCache server.
 ### E116 The disk keeps your agents' conversations longest
 - Switch: `LMCACHE_MEOW_TIER=1` on the server (unset = upstream's LRU).
   `LMCACHE_MEOW_TIER_RESERVE_GB=<GB>` (default 150), `LMCACHE_MEOW_TIER_SAVE_S=<seconds>` (default 60).
+  It acts only when the disk adapter has `"eviction": {"eviction_policy": "LRU"}` (command above);
+  otherwise the switch does nothing and no line says so.
 - Each request of an agent has to carry the tag, as a number:
   `"kv_transfer_params": {"lmcache.meow_tier": 0}`. If callers you do not trust reach the engine, take
   the field out of their requests.
@@ -250,7 +270,10 @@ LMCache server.
     left. Everything else goes by last use. The reserve is no partition: batch work may fill it while
     agents leave it empty.
   - A lookup and the end of a request count as a use of the whole conversation. Its end goes first.
-  - Order and class are saved in `meow-order.jsonl` in the disk folder and survive a restart.
+  - Order and class are saved in `meow-order.jsonl` in the disk folder and survive a restart. That needs
+    the adapter `nixl_store_dynamic` and E030's `LMCACHE_MEOW_L2_SYNC=1`.
+  - Files from before the first start with the switch count as batch work until a tagged request uses
+    them.
   - Also with the switch off: a file that cannot be removed no longer stops eviction for good, and a
     key that is stored again during an eviction is not forgotten.
 - Simulated: a replay of 88,944 recorded requests of one week. A long re-read is a turn that has to read
@@ -280,7 +303,8 @@ LMCache server.
 - Written by: Claude.
 
 ### E117 A server that hung cannot write over another prompt
-- Switch: none. Engine and server need the patch; with only one of them everything is as before.
+- Switch: none. Engine and server need the patch and the same `/dev/shm` (two containers: a shared one);
+  otherwise everything is as before, and the server does not say so.
 - Files: new `v1/multiprocess/meow_fence.py`, `v1/multiprocess/modules/lmcache_driven_transfer.py`,
   `v1/multiprocess/custom_types.py`, `v1/distributed/storage_manager.py`,
   `integration/vllm/vllm_multi_process_adapter.py`.
@@ -312,8 +336,11 @@ LMCache server.
 
 ### E118 The memory tier keeps them, too
 - Switch: `LMCACHE_MEOW_TIER_L1_GB=<GB>` on the server (0 or unset = the configured policy; we use 8 of
-  24 GiB). Needs `LMCACHE_MEOW_TIER=1` and the tag of E116. `LMCACHE_MEOW_TIER_L1_MIN=<minutes>`
-  (default 30).
+  24 GiB). Needs `LMCACHE_MEOW_TIER=1`, the tag of E116 and `--eviction-policy LRU`.
+  `LMCACHE_MEOW_TIER_L1_MIN=<minutes>` (default 30).
+- Keep it well below the mark at which the memory is cleaned up (ours: 0.68 of 24 GiB), and set E034's
+  `LMCACHE_MEOW_SYNC_EVICT=1`. The regular clean-up never touches the reserve, so one that is too large
+  leaves no room for anybody else.
 - Files: `v1/distributed/eviction_policy/meow_tier.py`, `v1/distributed/l1_manager.py`,
   `v1/distributed/internal_api.py`, `v1/distributed/storage_manager.py`,
   `v1/distributed/storage_controllers/eviction_controller.py`.
@@ -326,8 +353,8 @@ LMCache server.
   from the disk with v2.5 and 0 with v2.6. Its first text came after 940 and 665 ms (median).
 - Simulated, a week of 92,124 requests: agents read 146 GB from the disk in place of 313, batch work
   3,710 in place of 3,463.
-- Signs it is off or broken: at start `E118 LMCACHE_MEOW_TIER_L1_GB=8: L1 evicts by class`. `/status`
-  has `meow_tier` under the L1 eviction controller.
+- Signs it is off or broken: at start `E118 LMCACHE_MEOW_TIER_L1_GB=8: L1 evicts by class`. In `/status`
+  `meow_tier` under the L1 eviction controller is `null` when it is off.
 - At the next upstream version: as E116.
 - Upstream status: not proposed.
 - Written by: Claude; reviewed like E117.
