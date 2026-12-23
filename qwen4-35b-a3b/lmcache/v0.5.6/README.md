@@ -328,7 +328,8 @@ LMCache server.
     120 s have passed.
   - The server waits for a step of the engine in its own thread and sees when the engine has ended.
 - Measured on the small test engine: after a stand-still of 99 s 59 of 59 late objects held another
-  prompt's state. With the patch 0. Never seen in production.
+  prompt's state. With the patch (8 runs, stand-stills of 34 to 45 s) the server refused 13 or 14 late
+  transfers a run, and none of the 11 objects that it still wrote was wrong. Never seen in production.
 - Cost: a load that comes while the engine computes a step ends about 2 ms (24 chunks) to 4 ms (200
   chunks) later. With an idle card nothing is slower.
 - Limit: a server that stands still for more than 120 s when a load is already queued on the card can
